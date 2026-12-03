@@ -9,7 +9,8 @@ from pathlib import Path
 import streamlit as st
 
 from source_ui import render_cited_answer, render_results
-from answering import ANSWER_MODEL, INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, answer_question, review_answer
+from answering import (ANSWER_MODEL, FINAL_INSTRUCTIONS, INSTRUCTIONS, REVIEW_INSTRUCTIONS,
+                       SUPPORT_INSTRUCTIONS, answer_question, review_answer)
 from answer_evaluation_ui import render_answer_evaluation
 from build_index import build
 from eval_retrieval import load_questions
@@ -197,7 +198,7 @@ if submitted:
                     if answer_context == "Whole documents":
                         results = whole_documents(results, retriever.tracer)
                     key = (question.strip(), selected, search_mode, int(top_k), vector_percent, answer_context,
-                           ANSWER_MODEL, INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, tuple(
+                           ANSWER_MODEL, INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, SUPPORT_INSTRUCTIONS, tuple(
                         (r["chunk_id"], r["text"]) for r in results
                     ))
                     cached = st.session_state.get("last_cited_answer")

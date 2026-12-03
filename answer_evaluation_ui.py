@@ -10,6 +10,12 @@ from supabase_store import index_version
 from eval_answers import ANSWER_MODEL, GRADER_MODEL, REPORT_DIR, run_answer_eval
 
 
+def pass_comparison(label, before, after):
+    gained = sum(a == "fail" and b == "pass" for a, b in zip(before, after, strict=True))
+    lost = sum(a == "pass" and b == "fail" for a, b in zip(before, after, strict=True))
+    return f"{label} **{after.count('pass')}/{len(after)}** · {gained} gained · {lost} lost"
+
+
 def render_answer_evaluation(selected, manifest, get_retriever):
     st.subheader("Answer evaluation")
     if not manifest["full_corpus"]:
@@ -60,14 +66,20 @@ def render_answer_evaluation(selected, manifest, get_retriever):
             st.table(comparisons)
     paired = [r for r in rows if "single_pass" in r and r["outcome"] != "error"]
     if paired:
-        base = sum(r["single_pass"]["outcome"] == "pass" for r in paired)
-        gained = sum(r["outcome"] == "pass" and r["single_pass"]["outcome"] == "fail" for r in paired)
-        lost = sum(r["outcome"] == "fail" and r["single_pass"]["outcome"] == "pass" for r in paired)
+        initial = [r["single_pass"]["outcome"] for r in paired]
+        before_review = [r.get("verified_draft", r["single_pass"])["outcome"] for r in paired]
+        final = [r["outcome"] for r in paired]
+        st.write(f"Single pass **{initial.count('pass')}/{len(paired)}**")
+        verification_times = [r["verification_ms"] for r in paired if "verification_ms" in r]
+        if verification_times:
+            st.write(pass_comparison("After citation verification", initial, before_review))
+            st.caption(f"Median citation verification time {median(verification_times)/1000:.1f} s")
+        legacy_replay = report.get("single_pass_run_id") and not verification_times
+        label = "After replay" if legacy_replay else "With review"
+        st.write(pass_comparison(label, before_review, final))
         searches = sum(r["review"]["action"] == "search" for r in paired)
-        st.write(f"Single pass **{base}/{len(paired)}** · With review **{base+gained-lost}/{len(paired)}** "
-                 f"· {gained} gained · {lost} lost")
-        st.caption(f"{searches} follow-up searches · Median review and follow-up time "
-                   f"{median(r['review_ms'] for r in paired)/1000:.1f} s")
+        timing = "replay" if legacy_replay else "review and follow-up"
+        st.caption(f"{searches} follow-up searches · Median {timing} time {median(r['review_ms'] for r in paired)/1000:.1f} s")
     recovered = sum(bool(r.get("initial_attempt_error") or r.get("retried_execution_error")) for r in rows)
     if recovered:
         st.caption(f"{recovered} questions required a retry after a CLI or output-validation error. "
@@ -146,7 +158,11 @@ def render_answer_evaluation(selected, manifest, get_retriever):
             if "error" in row:
                 st.error(row["error"])
             if review := row.get("review"):
-                st.write(f"First draft **{row['single_pass']['outcome']}** · Review **{review['action']}**")
+                stages = [f"First draft **{row['single_pass']['outcome']}**"]
+                if verified := row.get("verified_draft"):
+                    stages.append(f"After citation verification **{verified['outcome']}**")
+                stages.append(f"Review **{review['action']}**")
+                st.write(" · ".join(stages))
                 st.write(review["reason"])
                 if row["single_pass"]["outcome"] != row["outcome"]:
                     st.caption(f"First-draft grade · {row['single_pass']['grade']['summary']}")

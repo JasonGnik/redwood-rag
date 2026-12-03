@@ -7,7 +7,9 @@ usage. Check `codex login status` or use `codex login` to sign in. The default
 retrieves five chunk hits and loads their distinct whole documents on Supabase. Click a numbered citation in the answer to jump to its supporting quote and
 highlighted text in the Sources panel. In the sidebar, open **Try a question with a reference answer** to load a
 development question. After generation, compare the answer with the benchmark
-facts and check its citations. The live answer and review calls have access to the question and retrieved evidence. The app checks that the quoted text occurs in the cited passage.
+facts and check its citations. For each proposed answer with matching quotes, one additional
+Luna call checks whether each quote supports the entire claim. It can expand a quote to a
+continuous span in the same passage. The app checks that span before displaying the citation.
 Off-topic and insufficient-evidence responses have no generated claims.
 Partial answers identify what evidence is missing. **Search documents** and the
 retrieval evaluation work independently of Codex. With Langfuse configured,
