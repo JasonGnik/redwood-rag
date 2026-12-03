@@ -178,7 +178,9 @@ class ReviewTests(unittest.TestCase):
         self.retrieve.return_value = []
         partial = Answer(**{**self.draft, "missing": ""})
         decision = Review(action="search", reason="Missing owner", query="certificate owner", replacement=partial)
-        answer, _, details = self.run_review(decision)
+        with patch("answering.supported_claims", side_effect=ValueError("Codex timed out.")) as support:
+            answer, _, details = self.run_review(decision)
+        support.assert_not_called()
         self.assertEqual(answer, self.draft)
         self.assertIn("incomplete", details["rejected_edit"])
         self.retrieve.assert_called_once_with("certificate owner")

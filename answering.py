@@ -152,6 +152,8 @@ def supported_claims(question, claims, results):
 
 def verify_answer(question, answer, results, *, discard_unsupported=False):
     if answer.status in {"answered", "partial"}:
+        if not discard_unsupported:
+            validate_cited_answer(answer, results)
         claims = supported_claims(question, answer.claims, results)
         if len(claims) < len(answer.claims) and not discard_unsupported:
             raise UnsupportedCitation("A citation did not support the full claim.")
@@ -163,15 +165,19 @@ def verify_answer(question, answer, results, *, discard_unsupported=False):
     return validated_answer(answer, results)
 
 
+def validate_cited_answer(answer, results):
+    for claim in answer.claims:
+        if not claim_has_quote(claim, results):
+            raise UnsupportedCitation("The model supplied a citation that could not be verified. Inspect the passages below.")
+    if not answer.claims or (answer.status == "partial" and not answer.missing.strip()):
+        raise InvalidAnswer("The model returned an incomplete answer. Inspect the passages below.")
+
+
 def validated_answer(answer, results):
     if answer.status in {"off_topic", "insufficient"}:
         answer.claims = []
     else:
-        for claim in answer.claims:
-            if not claim_has_quote(claim, results):
-                raise UnsupportedCitation("The model supplied a citation that could not be verified. Inspect the passages below.")
-        if not answer.claims or (answer.status == "partial" and not answer.missing.strip()):
-            raise InvalidAnswer("The model returned an incomplete answer. Inspect the passages below.")
+        validate_cited_answer(answer, results)
     if answer.status != "partial":
         answer.missing = ""
     return answer.model_dump()
