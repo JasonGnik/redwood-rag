@@ -36,6 +36,15 @@ class AnswerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.generate(status="partial")
 
+    def test_unique_quote_can_recover_a_wrong_passage_number(self):
+        self.results.insert(0, {"chunk_id": "other", "text": "A different policy."})
+        self.assertEqual(self.generate()["claims"][0]["passage"], 2)
+
+    def test_ambiguous_quote_cannot_recover_a_wrong_passage_number(self):
+        self.results.insert(0, {"chunk_id": "other", "text": "A different policy."})
+        self.results.append({"chunk_id": "also", "text": "The other renewal period is 18 months."})
+        self.assertEqual(self.generate()["status"], "insufficient")
+
 
 class ReviewTests(unittest.TestCase):
     def setUp(self):
@@ -102,3 +111,14 @@ class ReviewTests(unittest.TestCase):
         answer, _, details = self.run_review(Review(action="revise", reason="Added owner", query="", replacement=invalid))
         self.assertEqual(answer, self.draft)
         self.assertIn("citation", details["rejected_edit"])
+
+    def test_review_recovers_unique_quote_without_reordering_sources(self):
+        from answering import Review
+        self.sources.append({"chunk_id": "two", "text": "Owner is Pat."})
+        corrected = Answer(status="answered", missing="", claims=self.draft["claims"] + [
+            {"passage": 1, "statement": "Pat owns it.", "quote": "Owner is Pat."},
+        ])
+        answer, sources, _ = self.run_review(Review(action="revise", reason="Added owner", query="",
+                                                   replacement=corrected))
+        self.assertEqual(answer["claims"][-1]["passage"], 2)
+        self.assertEqual(sources, self.sources)

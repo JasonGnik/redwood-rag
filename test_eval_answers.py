@@ -42,6 +42,7 @@ class PairedEvalTests(unittest.TestCase):
         self.assertEqual(row["outcome"], "pass")
         self.assertTrue(row["reused_grade"])
         self.assertEqual(row["single_pass"]["outcome"], "pass")
+        self.assertEqual(row["initial_matched_documents"], ["guide"])
         self.assertEqual(row["matched_documents"], ["guide"])
         self.assertEqual(review.call_args.args[:3], ("How long?", answer, sources))
         grader.assert_called_once()

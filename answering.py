@@ -31,6 +31,11 @@ Decide scope from what the user is asking. General coding tasks, entertainment, 
 are off_topic even if they share words with a passage. Internal technical procedures are in scope.
 For an in-scope question, make only claims directly supported by the supplied text. For each claim,
 give a concise statement, the supporting passage number and an exact continuous quote copied from it.
+Work through every requested part of the question, including requested lists, conditions, values,
+units and exceptions. Use matched excerpts to find relevant sections, then check the full passages
+for the remaining details and their context. Matched excerpts are only pointers into those passages.
+Use separate claims when different passages or noncontiguous quotes support different details.
+Choose a quote that establishes the entire statement, including who or what it applies to.
 If all requested facts are supported use answered. If only some are supported use partial and set missing
 to a short description of the requested information you could not establish, without guessing its value.
 When no requested fact is supported use insufficient. For off_topic or insufficient return empty claims.
@@ -76,9 +81,19 @@ def codex_structured(payload, instructions, schema_type, model, *, timeout=120):
             raise ValueError("Codex returned an unreadable answer. Inspect the passages below.") from exc
 
 
+def answer_passages(results):
+    passages = []
+    for i, row in enumerate(results, 1):
+        passage = {"passage": i, "text": row["text"]}
+        if row.get("matched_excerpt"):
+            passage["matched_excerpt"] = row["matched_excerpt"]
+        passages.append(passage)
+    return passages
+
+
 def codex_answer(question, results):
-    passages = [{"passage": i, "text": row["text"]} for i, row in enumerate(results, 1)]
-    return codex_structured({"question": question, "passages": passages}, INSTRUCTIONS, Answer, ANSWER_MODEL)
+    return codex_structured({"question": question, "passages": answer_passages(results)},
+                            INSTRUCTIONS, Answer, ANSWER_MODEL)
 
 
 def answer_question(question, results, tracer):
@@ -86,15 +101,11 @@ def answer_question(question, results, tracer):
         "provider": "codex-cli", "model": ANSWER_MODEL, "question": question, "chunk_ids": [row["chunk_id"] for row in results],
     }) as span:
         answer = codex_answer(question, results)
-        if answer.status in {"answered", "partial"}:
-            verified = [c for c in answer.claims if claim_has_quote(c, results)]
-            if len(verified) < len(answer.claims):
-                span["discarded_claim_count"] = len(answer.claims) - len(verified)
-                answer.claims = verified
-                answer.status = "partial" if verified else "insufficient"
-                if verified:
-                    answer.missing = " ".join(filter(None, [answer.missing, "Part of the requested answer lacked a verifiable citation."]))
-        span["output"] = validated_answer(answer, results)
+        claim_count = len(answer.claims) if answer.status in {"answered", "partial"} else 0
+        span["output"] = validated_answer(answer, results, discard_invalid=True)
+        discarded = claim_count - len(span["output"]["claims"])
+        if discarded:
+            span["discarded_claim_count"] = discarded
         return span["output"]
 
 
@@ -104,14 +115,34 @@ def claim_has_quote(claim, results):
             and quote in " ".join(results[claim.passage - 1]["text"].split()))
 
 
-def validated_answer(answer, results):
+def validated_answer(answer, results, *, discard_invalid=False):
     if answer.status in {"off_topic", "insufficient"}:
         answer.claims = []
     else:
+        texts = [" ".join(row["text"].split()) for row in results]
+        verified = []
         for claim in answer.claims:
-            if not claim_has_quote(claim, results):
+            quote = " ".join(claim.quote.split())
+            if claim.statement.strip() and quote and 1 <= claim.passage <= len(texts):
+                if quote in texts[claim.passage - 1]:
+                    verified.append(claim)
+                    continue
+                matches = [i for i, text in enumerate(texts, 1) if quote in text]
+                if len(matches) == 1:
+                    verified.append(claim.model_copy(update={"passage": matches[0]}))
+                    continue
+            if not discard_invalid:
                 raise ValueError("The model supplied a citation that could not be verified. Inspect the passages below.")
-        if not answer.claims or (answer.status == "partial" and not answer.missing.strip()):
+        if len(verified) < len(answer.claims):
+            answer.status = "partial" if verified else "insufficient"
+            if verified:
+                answer.missing = " ".join(filter(None, [
+                    answer.missing, "Part of the requested answer lacked a verifiable citation.",
+                ]))
+        answer.claims = verified
+        if (answer.status != "insufficient" and not answer.claims) or (
+            answer.status == "partial" and not answer.missing.strip()
+        ):
             raise ValueError("The model returned an incomplete answer. Inspect the passages below.")
     if answer.status != "partial":
         answer.missing = ""
@@ -149,8 +180,7 @@ def review_answer(question, draft, sources, retrieve, tracer):
                                 "query": "", "added_sources": []}
 
     def payload(rows):
-        return {"question": question, "draft": draft,
-                "passages": [{"passage": i, "text": row["text"]} for i, row in enumerate(rows, 1)]}
+        return {"question": question, "draft": draft, "passages": answer_passages(rows)}
 
     with tracer.span("answer-review", {"question": question, "model": ANSWER_MODEL,
                                       "sources": [r["chunk_id"] for r in sources]}) as span:
