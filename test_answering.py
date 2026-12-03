@@ -182,3 +182,21 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(answer, self.draft)
         self.assertIn("citation", details["rejected_edit"])
         self.assertIn("citation", details["rejected_final"])
+
+    def test_support_timeout_propagates_during_edit_and_final(self):
+        from answering import Review, review_answer
+
+        edit = Review(action="revise", reason="Check duration", query="", replacement=self.draft)
+        search = Review(action="search", reason="Find owner", query="owner", replacement=self.draft)
+        self.retrieve.return_value = [{"chunk_id": "two", "text": "Owner is Pat."}]
+        final = Answer(status="answered", missing="", claims=[
+            {"passage": 2, "statement": "Pat owns it.", "quote": "Owner is Pat."},
+        ])
+        for stage, replies in [
+            ("edit", [edit]),
+            ("final", [search, support_checks("18 months"), final]),
+        ]:
+            with self.subTest(stage=stage), patch(
+                "answering.codex_structured", side_effect=[*replies, ValueError("Codex timed out.")]
+            ), self.assertRaisesRegex(ValueError, "Codex timed out"):
+                review_answer("Who owns it?", self.draft, self.sources, self.retrieve, self.tracer)
