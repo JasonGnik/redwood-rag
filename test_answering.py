@@ -3,7 +3,7 @@
 import unittest
 from unittest.mock import patch
 
-from answering import Answer, CitationSupport, answer_question, claim_has_quote
+from answering import Answer, CitationSupport, InvalidAnswer, answer_question, claim_has_quote, supported_claims
 from tracing import Tracer
 
 
@@ -44,6 +44,25 @@ class AnswerTests(unittest.TestCase):
     def test_partial_answer_must_identify_missing_information(self):
         with self.assertRaises(ValueError):
             self.generate(status="partial")
+
+    def test_partial_draft_checks_missing_detail_before_discarding_a_claim(self):
+        draft = Answer(status="partial", missing="  ", claims=[
+            {"statement": "It lasts 18 months.", "quote": "18 months.", "passage": 1},
+            {"statement": "It renews automatically.", "quote": "18 months.", "passage": 1},
+        ])
+        with patch("answering.codex_answer", return_value=draft), patch(
+            "answering.supported_claims", wraps=supported_claims
+        ) as support, patch("answering.codex_structured", return_value=support_checks("18 months.", None)):
+            with self.assertRaisesRegex(InvalidAnswer, "incomplete"):
+                answer_question("What are the terms and who owns it?", self.results, self.tracer)
+            support.assert_not_called()
+
+            draft.missing = "The owner is unknown."
+            answer = answer_question("What are the terms and who owns it?", self.results, self.tracer)
+        support.assert_called_once()
+        self.assertEqual(answer["status"], "partial")
+        self.assertEqual(answer["claims"], [draft.claims[0].model_dump()])
+        self.assertEqual(answer["missing"], "The owner is unknown. Part of the requested answer lacked a verifiable citation.")
 
     def test_material_detail_requires_a_continuous_quote_from_the_same_passage(self):
         original = "18 months."

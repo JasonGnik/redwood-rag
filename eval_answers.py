@@ -119,7 +119,13 @@ IDs of the specific supporting lines. For absent, return an empty list. Explain 
         return facts
 
 
-def score_answer(question, row, tracer):
+def score_answer(question, row, tracer, *, reuse_from=()):
+    # Review can append sources, but preserves the passages cited by an earlier answer.
+    for previous in reuse_from:
+        if row["answer"] == previous["answer"]:
+            row.update({k: previous[k] for k in ("grade", "correct", "citations_supported", "outcome")})
+            row.update(grade_ms=0, reused_grade=True)
+            return
     started = time.monotonic()
     with tracer.span("citation-and-answer-grading", {"model": GRADER_MODEL, "question_id": question["question_id"]}) as span:
         grade = grade_answer(question, row["answer"], row["results"])
@@ -154,25 +160,29 @@ def evaluate_question(question, retrieve, tracer, prior=None):
                 score_answer(question, initial, tracer)
             row["single_pass"] = {k: initial[k] for k in ("outcome", "answer", "answer_ms", "grade")}
             row["initial_source_count"] = len(row["results"])
+            verified = initial
+            if prior is not None:
+                stage = "citation verification"
+                started = time.monotonic()
+                draft = verify_answer(question["question"], Answer.model_validate(initial["answer"]), row["results"],
+                                      discard_unsupported=True)
+                row["verification_ms"] = round((time.monotonic() - started) * 1000)
+                row["answer_ms"] += row["verification_ms"]
+                row["verified_draft"] = {"answer": draft}
+                stage = "verified draft grading"
+                verified = {"answer": draft, "results": row["results"]}
+                score_answer(question, verified, tracer, reuse_from=(initial,))
+                row["verified_draft"].update({k: verified[k] for k in ("outcome", "grade", "grade_ms")})
             stage = "answer review"
             started = time.monotonic()
-            draft = row["answer"]
-            if prior is not None:
-                # Historical drafts predate live support checks. Keep the recorded baseline intact.
-                draft = verify_answer(question["question"], Answer.model_validate(draft), row["results"],
-                                      discard_unsupported=True)
-            answer, sources, review = review_answer(question["question"], draft, row["results"], retrieve, tracer)
+            answer, sources, review = review_answer(question["question"], verified["answer"], row["results"], retrieve, tracer)
             row["review_ms"] = round((time.monotonic() - started) * 1000)
             row.update(answer=answer, results=sources, review=review, answer_ms=row["answer_ms"] + row["review_ms"])
             expected = set(question["expected_doc_ids"])
             row["expected_documents"] = sorted(expected)
             row["matched_documents"] = sorted(expected.intersection(r["doc_id"] for r in sources))
             stage = "final grading"
-            if answer == initial["answer"]:
-                row.update({k: initial[k] for k in ("grade", "correct", "citations_supported", "outcome")})
-                row.update(grade_ms=0, reused_grade=True)
-            else:
-                score_answer(question, row, tracer)
+            score_answer(question, row, tracer, reuse_from=(verified, initial))
             if row["outcome"] == "fail":
                 try:
                     row["evidence_audit"] = audit_sources(question, sources, tracer)
