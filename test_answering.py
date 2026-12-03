@@ -3,8 +3,13 @@
 import unittest
 from unittest.mock import patch
 
-from answering import Answer, answer_question
+from answering import Answer, CitationSupport, answer_question, claim_has_quote
 from tracing import Tracer
+
+
+def support_checks(*quotes):
+    return CitationSupport(checks=[{"number": i, "supporting_quote": quote}
+                                   for i, quote in enumerate(quotes, 1)])
 
 
 class AnswerTests(unittest.TestCase):
@@ -14,14 +19,18 @@ class AnswerTests(unittest.TestCase):
         self.tracer.client = None
         self.results = [{"chunk_id": "guide:0:1", "text": "The certificate is valid for 18 months."}]
 
-    def generate(self, status="answered", passage=1, quote="18 months"):
+    def generate(self, status="answered", passage=1, quote="18 months."):
         reply = Answer(status=status, claims=[{"statement": "It lasts 18 months.", "passage": passage,
                                               "quote": quote}], missing="")
-        with patch("answering.codex_answer", return_value=reply):
+        with patch("answering.codex_answer", return_value=reply), patch(
+            "answering.codex_structured", return_value=support_checks(quote)
+        ):
             return answer_question("How long is it valid?", self.results, self.tracer)
 
     def test_claim_requires_a_real_quote_from_its_numbered_passage(self):
-        self.assertEqual(self.generate()["claims"][0]["passage"], 1)
+        self.assertEqual(self.generate()["claims"], [
+            {"statement": "It lasts 18 months.", "passage": 1, "quote": "18 months."},
+        ])
         for passage, quote in [(2, "18 months"), (1, "24 months"), (1, " ")]:
             with self.subTest(passage=passage, quote=quote):
                 answer = self.generate(passage=passage, quote=quote)
@@ -36,6 +45,59 @@ class AnswerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.generate(status="partial")
 
+    def test_material_detail_requires_a_continuous_quote_from_the_same_passage(self):
+        original = "18 months."
+        full = "18 months. It renews automatically."
+        draft = Answer(status="answered", missing="", claims=[{
+            "statement": "The certificate lasts 18 months and renews automatically.",
+            "passage": 1, "quote": original,
+        }])
+        # Even if another source contains a perfect repair, only source 1 can support this claim.
+        self.results.append({"chunk_id": "other", "text": full})
+        for suffix, proposed, expected in [
+            ("", None, None),
+            ("", full, None),
+            (" It renews automatically.", full, full),
+            (" Renewal follows approval. It renews automatically.", full, None),
+            (" It renews automatically.", "It renews automatically.", None),
+        ]:
+            with self.subTest(suffix=suffix, proposed=proposed):
+                self.results[0]["text"] = "The certificate is valid for 18 months." + suffix
+                self.assertTrue(claim_has_quote(draft.claims[0], self.results))
+                with patch("answering.codex_answer", return_value=draft), patch(
+                    "answering.codex_structured", return_value=support_checks(proposed)
+                ) as check:
+                    answer = answer_question("How long, and how is it renewed?", self.results, self.tracer)
+                self.assertEqual(check.call_args.args[0]["cited_passages"], {"1": self.results[0]["text"]})
+                self.assertEqual(check.call_args.args[0]["claims"][0]["statement"], draft.claims[0].statement)
+                if expected:
+                    self.assertEqual(answer["status"], "answered")
+                    self.assertEqual(answer["claims"], [{**draft.claims[0].model_dump(), "quote": expected}])
+                else:
+                    self.assertEqual((answer["status"], answer["claims"]), ("insufficient", []))
+
+    def test_unsupported_detail_downgrades_mixed_answer_to_partial(self):
+        draft = Answer(status="answered", missing="", claims=[
+            {"statement": "It lasts 18 months.", "quote": "18 months.", "passage": 1},
+            {"statement": "It automatically renews after 18 months.", "quote": "18 months.", "passage": 1},
+        ])
+        with patch("answering.codex_answer", return_value=draft), patch(
+            "answering.codex_structured", return_value=support_checks("18 months.", None)
+        ) as check:
+            answer = answer_question("What are the terms?", self.results, self.tracer)
+        check.assert_called_once()
+        self.assertEqual((answer["status"], answer["claims"]), ("partial", [draft.claims[0].model_dump()]))
+        self.assertTrue(answer["missing"])
+
+    def test_missing_support_check_cannot_approve_a_claim(self):
+        draft = Answer(status="answered", missing="", claims=[{
+            "statement": "It lasts 18 months.", "quote": "18 months.", "passage": 1,
+        }])
+        with patch("answering.codex_answer", return_value=draft), patch(
+            "answering.codex_structured", return_value=support_checks()
+        ), self.assertRaisesRegex(ValueError, "omitted"):
+            answer_question("How long?", self.results, self.tracer)
+
 
 class ReviewTests(unittest.TestCase):
     def setUp(self):
@@ -48,9 +110,15 @@ class ReviewTests(unittest.TestCase):
                             "quote": "18 months"}], missing="Owner").model_dump()
         self.retrieve = Mock()
 
-    def run_review(self, decision, final=None):
+    def run_review(self, decision, final=None, *, support=None):
         from answering import review_answer
-        with patch("answering.codex_structured", side_effect=[decision, final]) as calls:
+
+        def respond(payload, instructions, schema, model):
+            if schema is CitationSupport:
+                return support or support_checks(*(claim["quote"] for claim in payload["claims"]))
+            return final if schema is Answer else decision
+
+        with patch("answering.codex_structured", side_effect=respond) as calls:
             result = review_answer("How long and who owns it?", self.draft, self.sources, self.retrieve, self.tracer)
             self.assertTrue(all(c.args[-1] == "gpt-5.6-luna" for c in calls.call_args_list))
             self.assertTrue(all(c.args[0]["question"] == "How long and who owns it?" for c in calls.call_args_list))
@@ -102,3 +170,15 @@ class ReviewTests(unittest.TestCase):
         answer, _, details = self.run_review(Review(action="revise", reason="Added owner", query="", replacement=invalid))
         self.assertEqual(answer, self.draft)
         self.assertIn("citation", details["rejected_edit"])
+
+    def test_unsupported_review_and_final_keep_the_verified_draft(self):
+        from answering import Review
+        invalid = Answer(status="answered", missing="", claims=[{
+            "passage": 1, "statement": "It renews automatically after 18 months.", "quote": "18 months",
+        }])
+        self.retrieve.return_value = [{"chunk_id": "two", "text": "It renews automatically."}]
+        decision = Review(action="search", reason="Check renewal", query="renewal", replacement=invalid)
+        answer, _, details = self.run_review(decision, invalid, support=support_checks(None))
+        self.assertEqual(answer, self.draft)
+        self.assertIn("citation", details["rejected_edit"])
+        self.assertIn("citation", details["rejected_final"])

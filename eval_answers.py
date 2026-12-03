@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
 
-from answering import ANSWER_MODEL, answer_question, codex_structured, review_answer
+from answering import ANSWER_MODEL, Answer, answer_question, codex_structured, review_answer, verify_answer
 from document_context import whole_documents
 from eval_retrieval import load_questions
 from retrieval import DATA_DIR
@@ -156,7 +156,12 @@ def evaluate_question(question, retrieve, tracer, prior=None):
             row["initial_source_count"] = len(row["results"])
             stage = "answer review"
             started = time.monotonic()
-            answer, sources, review = review_answer(question["question"], row["answer"], row["results"], retrieve, tracer)
+            draft = row["answer"]
+            if prior is not None:
+                # Historical drafts predate live support checks. Keep the recorded baseline intact.
+                draft = verify_answer(question["question"], Answer.model_validate(draft), row["results"],
+                                      discard_unsupported=True)
+            answer, sources, review = review_answer(question["question"], draft, row["results"], retrieve, tracer)
             row["review_ms"] = round((time.monotonic() - started) * 1000)
             row.update(answer=answer, results=sources, review=review, answer_ms=row["answer_ms"] + row["review_ms"])
             expected = set(question["expected_doc_ids"])
