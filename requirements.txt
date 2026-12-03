@@ -1,0 +1,11 @@
+datasets
+pandas
+chromadb==1.5.9
+rank-bm25==0.2.2
+tokenizers>=0.20,<1
+langfuse==4.18.0
+python-dotenv>=1,<2
+streamlit==1.67.0
+pydantic>=2,<3
+psycopg[binary]>=3.2,<4
+pgvector>=0.3,<1
