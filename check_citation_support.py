@@ -11,8 +11,8 @@ class LiveCitationSupportTests(unittest.TestCase):
                  "passage": 1, "quote": "18 months."}
         draft = Answer(status="answered", claims=[claim], missing="")
         duration = "The certificate is valid for 18 months."
-        renewal = "It renews automatically."
-        for passage, has_renewal in [(duration, False), (f"{duration} {renewal}", True)]:
+        renewal = "It renews automatically"
+        for passage, has_renewal in [(duration, False), (f"{duration} {renewal}.", True)]:
             with self.subTest(passage=passage):
                 rows = [{"text": passage}]
                 print(f"\nClaim: {claim['statement']}\nPassage: {passage}", flush=True)

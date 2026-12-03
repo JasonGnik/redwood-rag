@@ -164,6 +164,36 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(answer, self.draft)
         self.assertEqual(details["added_sources"], [])
 
+    def test_missing_search_replacement_keeps_draft_and_runs_query(self):
+        from answering import Review
+        self.retrieve.return_value = self.sources
+        decision = Review(action="search", reason="Missing owner", query="certificate owner", replacement=None)
+        answer, _, details = self.run_review(decision)
+        self.assertEqual(answer, self.draft)
+        self.assertIn("omitted", details["rejected_edit"])
+        self.retrieve.assert_called_once_with("certificate owner")
+
+    def test_incomplete_partial_edit_keeps_draft_and_runs_query(self):
+        from answering import Review
+        self.retrieve.return_value = []
+        partial = Answer(**{**self.draft, "missing": ""})
+        decision = Review(action="search", reason="Missing owner", query="certificate owner", replacement=partial)
+        answer, _, details = self.run_review(decision)
+        self.assertEqual(answer, self.draft)
+        self.assertIn("incomplete", details["rejected_edit"])
+        self.retrieve.assert_called_once_with("certificate owner")
+
+    def test_incomplete_final_keeps_verified_replacement(self):
+        from answering import Review
+        self.retrieve.return_value = [{"chunk_id": "two", "text": "Owner unknown."}]
+        replacement = Answer(**{**self.draft, "missing": "Certificate owner"})
+        decision = Review(action="search", reason="Missing owner", query="certificate owner", replacement=replacement)
+        for final in [Answer(**{**self.draft, "missing": ""}), Answer(status="answered", claims=[], missing="")]:
+            with self.subTest(final=final):
+                answer, _, details = self.run_review(decision, final)
+                self.assertEqual(answer, replacement.model_dump())
+                self.assertIn("incomplete", details["rejected_final"])
+
     def test_revised_citation_is_validated(self):
         from answering import Review
         invalid = Answer(status="answered", missing="", claims=[{"passage": 1, "statement": "Pat owns it.", "quote": "Pat"}])

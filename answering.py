@@ -36,7 +36,11 @@ class CitationSupport(BaseModel):
     checks: list[ClaimSupport]
 
 
-class UnsupportedCitation(ValueError):
+class InvalidAnswer(ValueError):
+    """The answer is missing, incomplete, or unsupported by its sources."""
+
+
+class UnsupportedCitation(InvalidAnswer):
     """A claim lacks a verifiable supporting quote in its cited passage."""
 
 
@@ -165,9 +169,9 @@ def validated_answer(answer, results):
     else:
         for claim in answer.claims:
             if not claim_has_quote(claim, results):
-                raise ValueError("The model supplied a citation that could not be verified. Inspect the passages below.")
+                raise UnsupportedCitation("The model supplied a citation that could not be verified. Inspect the passages below.")
         if not answer.claims or (answer.status == "partial" and not answer.missing.strip()):
-            raise ValueError("The model returned an incomplete answer. Inspect the passages below.")
+            raise InvalidAnswer("The model returned an incomplete answer. Inspect the passages below.")
     if answer.status != "partial":
         answer.missing = ""
     return answer.model_dump()
@@ -214,11 +218,11 @@ def review_answer(question, draft, sources, retrieve, tracer):
         details = {"action": review.action, "reason": review.reason, "query": query, "added_sources": []}
         answer = draft
         if review.action != "accept":
-            if review.replacement is None:
-                raise ValueError("The reviewer omitted its proposed answer.")
             try:
+                if review.replacement is None:
+                    raise InvalidAnswer("The reviewer omitted its proposed answer.")
                 answer = verify_answer(question, review.replacement, sources)
-            except UnsupportedCitation as exc:
+            except InvalidAnswer as exc:
                 details["rejected_edit"] = str(exc)
         if review.action == "search" and (not query or answer["status"] == "off_topic"):
             raise ValueError("Luna requested a second search without a valid in-scope query.")
@@ -238,7 +242,7 @@ def review_answer(question, draft, sources, retrieve, tracer):
                 final = codex_structured(inputs, FINAL_INSTRUCTIONS, Answer, ANSWER_MODEL)
                 try:
                     answer = verify_answer(question, final, combined)
-                except UnsupportedCitation as exc:
+                except InvalidAnswer as exc:
                     details["rejected_final"] = str(exc)
                 span["output"] = {"answer": answer, "rejected_final": details.get("rejected_final")}
         sources = combined
