@@ -213,11 +213,15 @@ class ParentRetriever:
                 lexical_slots = round(8 * (1 - vector_weight))
                 ranked = list(dict.fromkeys([*selected, *lexical[:lexical_slots], *ranked]))
             elif dense_scores is not None:
-                ranked = top_indices(dense_scores, top_k)
-                scores = {i: (float(dense_scores[i]), 0) for i in ranked}
+                ranked = [i for i in top_indices(dense_scores, top_k) if np.isfinite(dense_scores[i])]
+                scores = {i: float(dense_scores[i]) for i in ranked}
             else:
-                ranked = lexical
-                scores = {i: (1 / rank, 0) for rank, i in enumerate(ranked, 1)}
+                ranked = lexical[:top_k]
+                scores = {i: 1 / rank for rank, i in enumerate(ranked, 1)}
+            if not hybrid:
+                with self.tracer.span("locate-parent-excerpts", {"parent_count": len(ranked)}):
+                    _, excerpts = self.rerank(question, ranked)
+                scores = {i: (scores[i], excerpts[i][1]) for i in ranked}
             results = []
             for i in ranked[:top_k]:
                 doc = self.documents[i]

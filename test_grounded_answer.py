@@ -25,3 +25,13 @@ class GroundedAnswerTests(unittest.TestCase):
         with patch("answering.codex_structured", side_effect=[draft, invalid]):
             answer = grounded_answer("How often?", [source])
         self.assertEqual(answer.claims[0].quote, source["text"])
+
+    def test_partial_revision_without_missing_detail_leaves_the_valid_draft(self):
+        source = {"text": "Rotate tokens quarterly."}
+        draft = GroundedAnswer(status="answered", missing="", claims=[
+            {"statement": "Rotate quarterly.", "passage": 1, "first_line": 1, "last_line": 1},
+        ])
+        invalid = draft.model_copy(update={"status": "partial"})
+        with patch("answering.codex_structured", side_effect=[draft, invalid]):
+            answer = grounded_answer("How often?", [source])
+        self.assertEqual(answer.status, "answered")

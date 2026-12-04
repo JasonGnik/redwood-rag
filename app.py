@@ -112,9 +112,7 @@ with st.sidebar:
             ),
         )
         manifest = manifests[selected]
-        if manifest.get("backend") == "parent-search":
-            st.caption(f"{manifest['document_count']:,} searchable documents")
-        else:
+        if manifest.get("backend") != "parent-search":
             st.caption(f"{manifest['chunk_count']:,} searchable chunks · MiniLM embeddings")
         if manifest.get("backend") == "supabase":
             st.link_button("Open Supabase tables", f"https://supabase.com/dashboard/project/{manifest['project_ref']}/editor")
@@ -165,7 +163,8 @@ with st.sidebar:
         parent_search = manifest.get("backend") == "parent-search"
         keyword_label = "Postgres keyword" if manifest.get("backend") == "supabase" else "BM25 keyword"
         mode = st.selectbox("Search method", ["Hybrid", keyword_label, "Vector semantic"])
-        vector_percent = st.slider("Vector contribution in hybrid search", 0, 100, 25, 5, format="%d%%")
+        balance_label = "Hybrid search balance" if parent_search else "Vector contribution in hybrid search"
+        vector_percent = st.slider(balance_label, 0, 100, 25, 5, format="%d%%")
         answer_context = st.selectbox("Context for answering", ["Matched chunks", "Whole documents"],
                                       index=int(parent_search or manifest.get("backend") == "supabase"))
         if parent_search:
@@ -251,6 +250,7 @@ if submitted:
             st.session_state["last_run"] = {
                 "question": question.strip(), "mode": mode, "vector_percent": vector_percent,
                 "top_k": int(top_k), "index": selected, "results": results,
+                "parent_search": parent_search,
                 "latency_ms": elapsed_ms, "trace": trace, "trace_url": trace_url,
                 "langfuse_configured": retriever.tracer.client is not None,
                 "answer_context": answer_context, "review": review, "answer": answer, "answer_error": answer_error, "reused_answer": reused_answer, "answer_model": ANSWER_MODEL, "search_stages": search_trace.get("stages", []),
@@ -292,7 +292,10 @@ if run and run["index"] == selected:
     with st.expander("Run details"):
         st.caption(f"{run['question']} · {run['mode']} · {run['top_k']} requested passages · {run['latency_ms']:,.0f} ms")
         if run["mode"] == "Hybrid":
-            st.caption(f"{100 - run['vector_percent']}% keyword / {run['vector_percent']}% vector")
+            if run.get("parent_search"):
+                st.caption(f"Hybrid search balance: {run['vector_percent']}%")
+            else:
+                st.caption(f"{100 - run['vector_percent']}% keyword / {run['vector_percent']}% vector")
         if run.get("answer"):
             st.caption(f"Context: {run.get('answer_context', 'Matched chunks')} · {len(run['results'])} sources")
         if run.get("answer_model") and run.get("answer"):

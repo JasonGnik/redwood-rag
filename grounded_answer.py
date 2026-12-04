@@ -89,10 +89,14 @@ def grounded_answer(question, results):
                                        GroundedAnswer, ANSWER_MODEL, timeout=240)
         except ValueError:
             revised = None
-        if revised and revised.claims and all(
-            claim.passage <= len(ranges)
-            and claim.first_line <= claim.last_line <= len(ranges[claim.passage - 1])
-            for claim in revised.claims
+        if (
+            revised and revised.status in {"answered", "partial"} and revised.claims
+            and (revised.status != "partial" or revised.missing.strip())
+            and all(
+                claim.statement.strip() and claim.passage <= len(ranges)
+                and claim.first_line <= claim.last_line <= len(ranges[claim.passage - 1])
+                for claim in revised.claims
+            )
         ):
             draft = revised
     claims = []

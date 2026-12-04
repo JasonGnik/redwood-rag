@@ -40,12 +40,19 @@ def render_evaluation(selected, manifest, get_retriever):
         st.info("Select the full-corpus index to evaluate retrieval quality.")
         return
 
-    hosted = manifest.get("backend") == "supabase"
+    backend = manifest.get("backend")
+    hosted = backend == "supabase"
+    parent_search = backend == "parent-search"
+    unit = "documents" if parent_search else "chunks"
+    default_top_k = 5
+    if parent_search:
+        from parent_retrieval import DEFAULT_TOP_K
+        default_top_k = DEFAULT_TOP_K
     lexical = "Postgres keyword" if hosted else "BM25 keyword"
     with st.form("evaluation_form"):
         left, right = st.columns(2)
         with left:
-            top_k = st.number_input("Evaluation: chunks to return", 1, 20, 5)
+            top_k = st.number_input(f"Evaluation: {unit} to return", 1, 20, default_top_k)
         with right:
             vector_weight = st.slider("Evaluation: vector contribution", 0, 100, 25, 5)
         st.caption(f"Each run tests {lexical}, vector search, and hybrid on the same development questions. The weight applies only to hybrid.")
@@ -73,7 +80,9 @@ def render_evaluation(selected, manifest, get_retriever):
     except (OSError, ValueError):
         st.error("The saved report could not be read. Run a new evaluation.")
         return
-    if report["index"].get("source_sha256") != manifest.get("source_sha256") or report["index"].get("chunk_count") != manifest.get("chunk_count"):
+    report_backend = report["index"].get("backend")
+    if (report_backend != backend or report["index"].get("source_sha256") != manifest.get("source_sha256")
+            or report["index"].get("chunk_count") != manifest.get("chunk_count")):
         st.info("The saved report belongs to a different index. Run an evaluation for the selected index.")
         return
 
@@ -81,7 +90,8 @@ def render_evaluation(selected, manifest, get_retriever):
         st.caption(f"Historical retrieval scores from {report['index'].get('backend', 'local Chroma')}.")
     k = report["summary"][0]["top_k_chunks"]
     dense = round(report["vector_weight"] * 100)
-    st.write(f"**Saved results: top {k} chunks · hybrid {100 - dense}% keyword / {dense}% vector**")
+    balance = f"hybrid balance {dense}%" if parent_search else f"hybrid {100 - dense}% keyword / {dense}% vector"
+    st.write(f"**Saved results: top {k} {unit} · {balance}**")
     st.caption("Changing the controls does not change saved scores. Run the evaluation to test new settings.")
     labels = {"bm25": ("Postgres keyword" if report["index"].get("backend") == "supabase" else "BM25 keyword"), "vector": "Vector semantic", "hybrid": "Hybrid"}
     st.table([
@@ -130,9 +140,11 @@ def render_evaluation(selected, manifest, get_retriever):
         st.write("**Reference answer**")
         st.markdown(question["gold_answer"])
         st.caption("The reference answer is shown for review only. It is never sent to the retrieval tool.")
-    with st.expander("Show the retrieved chunks"):
+    with st.expander("Show the retrieved passages" if parent_search else "Show the retrieved chunks"):
         # Read only the selected records; no need to load BM25 merely to review a report.
-        if hosted:
+        if report_backend == "parent-search":
+            chunks = {c["chunk_id"]: (c["text"], c) for c in row.get("retrieved_passages", [])}
+        elif report_backend == "supabase":
             with connect() as db:
                 chunks = {key: (c["text"], c) for key, c in fetch_chunks(db, row["retrieved_chunk_ids"]).items()}
         else:
@@ -152,5 +164,5 @@ def render_evaluation(selected, manifest, get_retriever):
                 st.write(f"**{rank}. {metadata['title']}**")
                 st.caption(f"{status} · {chunk_id}")
                 length = metadata["char_end"] - metadata["char_start"]
-                st.markdown(text[-length:])
+                st.markdown(text[-length:] if length else "")
     st.download_button("Download evaluation report", json.dumps(report, indent=2), "retrieval-evaluation.json", "application/json")

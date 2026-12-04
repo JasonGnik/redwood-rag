@@ -9,9 +9,10 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import pyarrow.parquet as pq
 from huggingface_hub import hf_hub_download
+from tokenizers import Tokenizer
 
 from parent_retrieval import BACKEND, OnnxTextModel, create_lexical_index
-from retrieval import DATA_DIR, MODEL, fingerprint
+from retrieval import DATA_DIR, MODEL, chunk_documents, fingerprint
 
 
 MODELS = {
@@ -27,16 +28,27 @@ def prepare(target, vectors_dir):
     if target.exists():
         raise FileExistsError(f"Index path already exists: {target}")
     docs_path = DATA_DIR / "docs.parquet"
-    documents = pq.read_table(docs_path, columns=["doc_id", "title", "content"]).to_pylist()
+    source_sha256 = fingerprint(docs_path)
+    table = pq.read_table(docs_path, columns=["doc_id", "title", "source_type", "content"])
+    documents = table.to_pylist()
     with (vectors_dir / "chunk_meta.jsonl").open() as source:
         metadata = [json.loads(line) for line in source]
     chunk_parents = np.asarray([item["source_row"] for item in metadata], dtype=np.int32)
     embeddings = vectors_dir / "chunk_embeddings.npy"
     vectors = np.load(embeddings, mmap_mode="r")
-    if (vectors.dtype != np.float32 or vectors.shape != (len(metadata), 384) or not len(metadata)
-            or any(not 0 <= i < len(documents) or documents[i]["doc_id"] != item["doc_id"]
-                   for i, item in zip(chunk_parents, metadata, strict=True))):
+    if vectors.dtype != np.float32 or vectors.shape != (len(metadata), 384) or not metadata:
         raise ValueError("Expected aligned float32 MiniLM vectors and metadata from this corpus.")
+    tokenizer = Tokenizer.from_file(str(vectors_dir / "onnx" / "tokenizer.json"))
+    tokenizer.no_truncation()
+    tokenizer.no_padding()
+    expected_chunks = chunk_documents(table.to_pandas(), tokenizer)
+    keys = ("chunk_id", "doc_id", "source_row")
+    with (vectors_dir / "chunks.jsonl").open() as chunks:
+        for line, item, expected in zip(chunks, metadata, expected_chunks, strict=True):
+            exported = json.loads(line)
+            if (any(exported[key] != expected[key] or item[key] != expected[key] for key in keys)
+                    or exported["text"] != expected["text"]):
+                raise ValueError(f"Saved chunk differs from the corpus: {expected['chunk_id']}")
     with TemporaryDirectory(prefix=".prepare-parent-", dir=target.parent) as temporary:
         path = Path(temporary) / "index"
         path.mkdir()
@@ -59,12 +71,14 @@ def prepare(target, vectors_dir):
         ]
         np.save(path / "parent_embeddings.npy", np.vstack(batches))
         manifest = {
-            "backend": BACKEND, "source_sha256": fingerprint(docs_path),
+            "backend": BACKEND, "source_sha256": source_sha256,
             "document_count": len(documents), "chunk_count": len(metadata),
             "embedding_model": MODEL, "parent_embedding_model": MODELS["bge"][0],
             "reranker_model": MODELS["reranker"][0], "full_corpus": True,
         }
         (path / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        if fingerprint(docs_path) != source_sha256:
+            raise ValueError("Documents changed while preparing the index. Retry with a matching export.")
         path.rename(target)
 
 

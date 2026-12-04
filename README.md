@@ -121,7 +121,7 @@ Document IDs and offsets are retained for citations and evaluation.
 ## Local parent search
 
 Prepare this index using the existing MiniLM export directory with
-`chunk_embeddings.npy`, `chunk_meta.jsonl`, and the MiniLM `onnx/` directory.
+`chunk_embeddings.npy`, `chunk_meta.jsonl`, `chunks.jsonl`, and the MiniLM `onnx/` directory.
 Use the same `data/docs.parquet` used for that export.
 
 ```bash
