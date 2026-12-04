@@ -54,8 +54,9 @@ def render_evaluation(selected, manifest, get_retriever):
         with left:
             top_k = st.number_input(f"Evaluation: {unit} to return", 1, 20, default_top_k)
         with right:
-            vector_weight = st.slider("Evaluation: vector contribution", 0, 100, 25, 5)
-        st.caption(f"Each run tests {lexical}, vector search, and hybrid on the same development questions. The weight applies only to hybrid.")
+            balance_label = "Evaluation: hybrid search balance" if parent_search else "Evaluation: vector contribution"
+            vector_weight = st.slider(balance_label, 0, 100, 25, 5)
+        st.caption(f"Each run tests {lexical}, vector search, and hybrid on the same development questions.")
         submitted = st.form_submit_button("Run development evaluation", type="primary")
     if submitted:
         progress = st.progress(0, text="Loading the full index…")
