@@ -97,27 +97,38 @@ def codex_answer(question, results):
                             INSTRUCTIONS, Answer, ANSWER_MODEL)
 
 
-def answer_question(question, results, tracer, *, source_spans=False):
+def answer_question(question, results, tracer, *, source_spans=False, metadata=None):
     model = PARENT_ANSWER_MODEL if source_spans else ANSWER_MODEL
-    with tracer.span("answer-generation", {
-        "provider": "codex-cli", "model": model, "question": question, "chunk_ids": [row["chunk_id"] for row in results],
-    }) as span:
+
+    def generate(model):
         if source_spans:
             from grounded_answer import grounded_answer
-            try:
-                answer = grounded_answer(question, results, model=model)
-            except ValueError as error:
-                with tracer.span("answer-generation-fallback", {"model": ANSWER_MODEL, "reason": str(error)}):
-                    answer = grounded_answer(question, results, model=ANSWER_MODEL)
-                span["model_used"] = ANSWER_MODEL
+            answer = grounded_answer(question, results, model=model)
         else:
             answer = codex_answer(question, results)
         claim_count = len(answer.claims) if answer.status in {"answered", "partial"} else 0
-        span["output"] = validated_answer(answer, results, discard_invalid=True, repair_citations=True)
-        discarded = claim_count - len(span["output"]["claims"])
+        checked = validated_answer(answer, results, discard_invalid=True, repair_citations=True)
+        return checked, claim_count - len(checked["claims"])
+
+    with tracer.span("answer-generation", {
+        "provider": "codex-cli", "model": model, "question": question, "chunk_ids": [row["chunk_id"] for row in results],
+    }) as span:
+        try:
+            answer, discarded = generate(model)
+        except ValueError as error:
+            if not source_spans:
+                raise
+            model = ANSWER_MODEL
+            with tracer.span("answer-generation-fallback", {"model": model, "reason": str(error)}) as fallback:
+                answer, discarded = generate(model)
+                fallback["output"] = answer
+        span["output"] = answer
+        span["model_used"] = model
+        if metadata is not None:
+            metadata["answer_model_used"] = model
         if discarded:
             span["discarded_claim_count"] = discarded
-        return span["output"]
+        return answer
 
 
 def claim_has_quote(claim, results):

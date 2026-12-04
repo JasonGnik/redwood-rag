@@ -149,7 +149,9 @@ def evaluate_question(question, retrieve, tracer, prior=None, *, source_spans=Fa
                 stage = "answer-generation"
                 started = time.monotonic()
                 if source_spans:
-                    row["answer"] = answer_question(question["question"], row["results"], tracer, source_spans=True)
+                    row["answer"] = answer_question(
+                        question["question"], row["results"], tracer, source_spans=True, metadata=row,
+                    )
                 else:
                     row["answer"] = answer_question(question["question"], row["results"], tracer)
                 row["answer_ms"] = round((time.monotonic() - started) * 1000)

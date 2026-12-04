@@ -15,11 +15,16 @@ class GroundedAnswerTests(unittest.TestCase):
         draft = Answer(status="answered", missing="", claims=[
             {"statement": "Rotate quarterly.", "passage": 1, "quote": "Rotate tokens quarterly."},
         ])
-        with patch("grounded_answer.grounded_answer", side_effect=[ValueError("timeout"), draft]) as generate:
-            answer = answer_question("How often?", [source], tracer, source_spans=True)
-        self.assertEqual([call.kwargs["model"] for call in generate.call_args_list],
-                         [PARENT_ANSWER_MODEL, ANSWER_MODEL])
-        self.assertEqual(answer, draft.model_dump())
+        empty_answer = Answer(status="answered", claims=[], missing="")
+        for unusable in (ValueError("timeout"), empty_answer):
+            with self.subTest(unusable=unusable):
+                metadata = {}
+                with patch("grounded_answer.grounded_answer", side_effect=[unusable, draft]) as generate:
+                    answer = answer_question("How often?", [source], tracer, source_spans=True, metadata=metadata)
+                self.assertEqual([call.kwargs["model"] for call in generate.call_args_list],
+                                 [PARENT_ANSWER_MODEL, ANSWER_MODEL])
+                self.assertEqual(answer, draft.model_dump())
+                self.assertEqual(metadata["answer_model_used"], ANSWER_MODEL)
 
     def test_source_span_copies_original_text_across_lines(self):
         source = {"text": "Rotation Policy\n\nRotate tokens quarterly.\nRecord the rotation date."}

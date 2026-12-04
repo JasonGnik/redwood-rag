@@ -197,6 +197,7 @@ if submitted:
             answer_error = None
             review = None
             reused_answer = False
+            answer_metadata = {}
             context = retriever.tracer.span("question-answering", {"question": question.strip()}) if answer_requested else nullcontext()
             with context as qa_trace:
                 started = time.perf_counter()
@@ -215,14 +216,17 @@ if submitted:
                     if cached and cached["key"] == key:
                         answer = cached["answer"]
                         results, review = cached["results"], cached["review"]
+                        answer_metadata = cached.get("metadata", {})
                         reused_answer = True
-                        with retriever.tracer.span("reuse-verified-answer", {"model_name": answer_model}) as span:
+                        reused_model = answer_metadata.get("answer_model_used", answer_model)
+                        with retriever.tracer.span("reuse-verified-answer", {"model_name": reused_model}) as span:
                             span["output"] = {"status": answer["status"]}
                     else:
                         with st.spinner("Writing and checking the answer…"):
                             try:
                                 if parent_search:
-                                    answer = answer_question(question.strip(), results, retriever.tracer, source_spans=True)
+                                    answer = answer_question(question.strip(), results, retriever.tracer,
+                                                             source_spans=True, metadata=answer_metadata)
                                 else:
                                     answer = answer_question(question.strip(), results, retriever.tracer)
 
@@ -231,7 +235,10 @@ if submitted:
                                         return whole_documents(hits, retriever.tracer) if answer_context == "Whole documents" else hits
 
                                     answer, results, review = review_answer(question.strip(), answer, results, follow_up, retriever.tracer)
-                                st.session_state["last_cited_answer"] = {"key": key, "answer": answer, "results": results, "review": review}
+                                st.session_state["last_cited_answer"] = {
+                                    "key": key, "answer": answer, "results": results, "review": review,
+                                    "metadata": answer_metadata,
+                                }
                             except Exception as error:
                                 if answer is None:
                                     if not isinstance(error, ValueError):
@@ -256,6 +263,7 @@ if submitted:
                 "latency_ms": elapsed_ms, "trace": trace, "trace_url": trace_url,
                 "langfuse_configured": retriever.tracer.client is not None,
                 "answer_context": answer_context, "review": review, "answer": answer, "answer_error": answer_error, "reused_answer": reused_answer, "answer_model": answer_model, "search_stages": search_trace.get("stages", []),
+                **answer_metadata,
             }
         except ValueError as error:
             st.error(str(error))
@@ -301,7 +309,8 @@ if run and run["index"] == selected:
         if run.get("answer"):
             st.caption(f"Context: {run.get('answer_context', 'Matched chunks')} · {len(run['results'])} sources")
         if run.get("answer_model") and run.get("answer"):
-            st.caption(f"Primary answer model: {run['answer_model']}" + (" · reused verified answer" if run.get("reused_answer") else ""))
+            st.caption(f"Answer model: {run.get('answer_model_used', run['answer_model'])}" +
+                       (" · reused verified answer" if run.get("reused_answer") else ""))
         if review := run.get("review"):
             st.write(f"Review · {review['action']} · {review['reason']}")
             if review.get("rejected_edit") or review.get("rejected_final"):
