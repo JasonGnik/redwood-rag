@@ -46,7 +46,7 @@ ANSWER_MODEL = "gpt-5.6-luna"
 PARENT_ANSWER_MODEL = "gpt-6.2-sol"
 
 
-def codex_structured(payload, instructions, schema_type, model, *, timeout=120):
+def codex_structured(payload, instructions, schema_type, model, *, timeout=120, reasoning_effort="low"):
     bundled = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")
     executable = shutil.which("codex") or os.getenv("CODEX_APP_RUNTIME_CLI_PATH")
     if not executable and bundled.is_file():
@@ -63,7 +63,7 @@ def codex_structured(payload, instructions, schema_type, model, *, timeout=120):
             executable, "exec", "--model", model, "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
             "--sandbox", "read-only", "--disable", "shell_tool", "--disable", "apps",
             "--disable", "plugins", "-c", 'web_search="disabled"', "-c", 'forced_login_method="chatgpt"',
-            "-c", "project_doc_max_bytes=0", "-c", 'model_reasoning_effort="low"',
+            "-c", "project_doc_max_bytes=0", "-c", "model_reasoning_effort=" + json.dumps(reasoning_effort),
             "-c", "developer_instructions=" + json.dumps(instructions + " Return the structured result directly. Never call tools."),
             "--output-schema", str(schema), "-o", str(output), "-",
         ]

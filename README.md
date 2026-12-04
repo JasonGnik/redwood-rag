@@ -33,6 +33,15 @@ server-side role accesses the tables over TLS. The local app and existing Langfu
 integration record the remote search stages, source IDs, context selection, and answers.
 The local files and Chroma index remain available for repeatable baseline comparisons.
 
+Set `FIRSTAGENT_SEMANTIC_RERANK=1` in `.env` to enable semantic reranking for hosted
+hybrid search. It retrieves up to 1,800 keyword hits and 500 cosine hits, then
+sends the question, titles, and opening excerpts of the top 160 source records
+to the signed-in Codex CLI. Codex selects up to five sources. A high-scoring
+hybrid leader can keep the fifth slot if Codex omits it. Hybrid order fills open
+slots and serves as the fallback if the CLI is unavailable. Each hit keeps its
+matched chunk and hybrid score. This adds a model call to hosted hybrid search,
+including retrieval evaluations.
+
 By default, hosted hybrid answers use the complete documents behind the five ranked
 chunks. The answer model also receives each matched excerpt as a pointer to the
 relevant section of its document.
