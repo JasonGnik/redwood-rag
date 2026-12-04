@@ -48,6 +48,50 @@ class PairedEvalTests(unittest.TestCase):
         self.assertEqual(row["outcome"], "pass")
         self.assertEqual(row["answer"], answer)
 
+    def test_draft_grading_timeout_still_allows_review_and_final_grading(self):
+        tracer = Tracer(Path("/dev/null"))
+        tracer.client = None
+        question = {"question_id": "q", "question": "Duration?", "gold_answer": "18 months",
+                    "answer_facts": ["18 months"], "expected_doc_ids": ["guide"]}
+        sources = [{"doc_id": "guide", "chunk_id": "guide:1", "text": "18 months"}]
+        answer = {"status": "answered", "claims": [{"passage": 1, "statement": "18 months",
+                                                    "quote": "18 months"}], "missing": ""}
+        grade = Grade(facts=[{"number": 1, "verdict": "covered", "reason": ""}],
+                      citations=[{"number": 1, "verdict": "supported", "reason": ""}],
+                      other_errors=[], summary="Correct.")
+        for error in (ValueError("timed out"), OSError("output unavailable")):
+            with self.subTest(error=error), patch(
+                "eval_answers.answer_question", return_value=answer
+            ), patch("eval_answers.review_answer", return_value=(answer, sources, {"action": "accept"})) as review, patch(
+                "eval_answers.grade_answer", side_effect=[error, grade]
+            ) as grader:
+                row = evaluate_question(question, lambda _: sources, tracer)
+                self.assertEqual(row["outcome"], "pass")
+                self.assertEqual(row["single_pass"]["outcome"], "error")
+                self.assertIn(str(error), row["single_pass"]["error"])
+                review.assert_called_once()
+                self.assertEqual(grader.call_count, 2)
+
+        from contextlib import contextmanager
+
+        class FailingGradeTrace:
+            recorded_failure = False
+
+            @contextmanager
+            def span(self, name, _inputs):
+                yield {}
+                if name == "citation-and-answer-grading" and not self.recorded_failure:
+                    self.recorded_failure = True
+                    raise OSError("grade trace unavailable")
+
+        with patch("eval_answers.answer_question", return_value=answer), patch(
+            "eval_answers.review_answer", return_value=(answer, sources, {"action": "accept"})
+        ), patch("eval_answers.grade_answer", return_value=grade) as grader:
+            row = evaluate_question(question, lambda _: sources, FailingGradeTrace())
+        self.assertEqual(row["outcome"], "pass")
+        self.assertNotIn("grade", row["single_pass"])
+        self.assertEqual(grader.call_count, 2)
+
     def test_unchanged_answer_reuses_grade_and_review_has_no_benchmark_labels(self):
         tracer = Tracer(Path("/dev/null"))
         tracer.client = None
@@ -87,6 +131,36 @@ class PairedEvalTests(unittest.TestCase):
 
 
 class SavedAnswerEvaluationTests(unittest.TestCase):
+    def test_reports_render_when_draft_grading_is_unavailable(self):
+        grade = {"facts": [], "citations": [], "other_errors": [], "summary": "Correct."}
+        baseline = {"outcome": "error", "error": "Grading timed out."}
+        row = {"question_id": "q", "question": "Duration?", "gold_answer": "18 months",
+               "answer_facts": [], "results": [], "retrieval_ms": 0,
+               "outcome": "pass", "grade": grade, "correct": True, "citations_supported": True}
+        manifest = {"full_corpus": True}
+        report = {"index": manifest, "answer_model": "draft", "grader_model": "grader",
+                  "created_at": "fixture", "reasoning_effort": "low", "top_k": 5, "vector_weight": 0.25,
+                  "question_ids": ["q"]}
+        paired = {**row, "single_pass": baseline, "review_ms": 1, "review": {"action": "accept", "reason": "Complete."}}
+        quote_first = {**row, "baseline": baseline,
+                       "parts": [{"requested_detail": "Duration", "evidence": []}]}
+        cases = [
+            (dict(report, rows=[paired]), "1 of those answers passed after review."),
+            (dict(report, experiment="quote-first", rows=[quote_first]), "Grading timed out."),
+        ]
+        for saved, expected in cases:
+            with tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                (folder / "report.json").write_text(json.dumps(saved))
+                with patch("answer_evaluation_ui.REPORT_DIR", folder):
+                    app = AppTest.from_string(
+                        "from answer_evaluation_ui import render_answer_evaluation\n"
+                        "render_answer_evaluation('local', {'full_corpus': True}, None)\n"
+                    ).run()
+                    app.radio[0].set_value("All questions").run()
+            self.assertFalse(app.exception)
+            self.assertTrue(any(expected in element.value for element in [*app.caption, *app.markdown]))
+
     def test_execution_error_without_final_document_coverage_renders(self):
         def failed_retrieval(_):
             raise ValueError("Retrieval unavailable")

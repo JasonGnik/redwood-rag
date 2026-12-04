@@ -51,23 +51,32 @@ def render_answer_evaluation(selected, manifest, get_retriever):
             if r["outcome"] == "error":
                 continue
             before, after = r["baseline"], r["grade"]
-            previous = sum(f["verdict"] == "covered" for f in before["grade"]["facts"])
+            previous = (sum(f["verdict"] == "covered" for f in before["grade"]["facts"])
+                        if "grade" in before else None)
             current = sum(f["verdict"] == "covered" for f in after["facts"])
             comparisons.append({"Question": r["question_id"], "Baseline": before["outcome"],
                                 "Quote-first": r["outcome"], "Facts before": previous, "Facts after": current,
                                 "Facts required": len(after["facts"])})
         if comparisons:
             st.table(comparisons)
-    paired = [r for r in rows if "single_pass" in r and r["outcome"] != "error"]
+    reviewed = [r for r in rows if "review" in r and r["outcome"] != "error"]
+    paired = [r for r in reviewed if r["single_pass"]["outcome"] != "error"]
     if paired:
         base = sum(r["single_pass"]["outcome"] == "pass" for r in paired)
+        after = sum(r["outcome"] == "pass" for r in paired)
         gained = sum(r["outcome"] == "pass" and r["single_pass"]["outcome"] == "fail" for r in paired)
         lost = sum(r["outcome"] == "fail" and r["single_pass"]["outcome"] == "pass" for r in paired)
-        searches = sum(r["review"]["action"] == "search" for r in paired)
-        st.write(f"Single pass **{base}/{len(paired)}** · With review **{base+gained-lost}/{len(paired)}** "
+        st.write(f"Single pass **{base}/{len(paired)}** · With review **{after}/{len(paired)}** "
                  f"· {gained} gained · {lost} lost")
+    if reviewed:
+        unpaired = [r for r in reviewed if r["single_pass"]["outcome"] == "error"]
+        if unpaired:
+            unpaired_passes = sum(r["outcome"] == "pass" for r in unpaired)
+            st.caption(f"First-draft grade unavailable for {len(unpaired)} reviewed answers. "
+                       f"{unpaired_passes} of those answers passed after review.")
+        searches = sum(r["review"]["action"] == "search" for r in reviewed)
         st.caption(f"{searches} follow-up searches · Median review and follow-up time "
-                   f"{median(r['review_ms'] for r in paired)/1000:.1f} s")
+                   f"{median(r['review_ms'] for r in reviewed)/1000:.1f} s")
     recovered = sum(bool(r.get("initial_attempt_error") or r.get("retried_execution_error")) for r in rows)
     if recovered:
         st.caption(f"{recovered} questions required a retry after a CLI or output-validation error. "
@@ -123,8 +132,11 @@ def render_answer_evaluation(selected, manifest, get_retriever):
     for row in shown:
         with st.expander(f"{row['question_id']} · {row['question']}"):
             if quote_first and row.get("parts"):
-                st.write(f"**Baseline** · {row['baseline']['outcome']} · {row['baseline']['grade']['summary']}")
-                if "grade" in row:
+                baseline = row["baseline"]
+                baseline_summary = (baseline["grade"]["summary"] if "grade" in baseline
+                                    else baseline.get("error", "No baseline grade"))
+                st.write(f"**Baseline** · {baseline['outcome']} · {baseline_summary}")
+                if "grade" in row and "grade" in baseline:
                     changes = [(fact, before["verdict"], after["verdict"])
                                for fact, before, after in zip(row["answer_facts"], row["baseline"]["grade"]["facts"],
                                                              row["grade"]["facts"], strict=True)
@@ -148,7 +160,9 @@ def render_answer_evaluation(selected, manifest, get_retriever):
             if review := row.get("review"):
                 st.write(f"First draft **{row['single_pass']['outcome']}** · Review **{review['action']}**")
                 st.write(review["reason"])
-                if row["single_pass"]["outcome"] != row["outcome"]:
+                if error := row["single_pass"].get("error"):
+                    st.caption(f"First-draft grading unavailable · {error}")
+                elif row["single_pass"]["outcome"] != row["outcome"]:
                     st.caption(f"First-draft grade · {row['single_pass']['grade']['summary']}")
                 if review.get("rejected_edit") or review.get("rejected_final"):
                     st.caption("An edit failed citation validation. The previous cited answer was retained at that step.")

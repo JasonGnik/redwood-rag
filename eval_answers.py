@@ -124,7 +124,9 @@ def score_answer(question, row, tracer):
     started = time.monotonic()
     with tracer.span("citation-and-answer-grading", {"model": GRADER_MODEL, "question_id": question["question_id"]}) as span:
         grade = grade_answer(question, row["answer"], row["results"])
-        span["output"] = row["grade"] = grade.model_dump()
+        checked = grade.model_dump()
+        span["output"] = checked
+    row["grade"] = checked
     row["grade_ms"] = round((time.monotonic() - started) * 1000)
     row["correct"] = all(c.verdict == "covered" for c in grade.facts) and not grade.other_errors
     row["citations_supported"] = all(c.verdict == "supported" for c in grade.citations) if grade.citations else None
@@ -161,8 +163,12 @@ def evaluate_question(question, retrieve, tracer, prior=None, *, saved_retrieval
             if prior and "grade" in prior:
                 initial.update({k: prior[k] for k in ("grade", "grade_ms", "correct", "citations_supported", "outcome")})
             else:
-                score_answer(question, initial, tracer)
-            row["single_pass"] = {k: initial[k] for k in ("outcome", "answer", "answer_ms", "grade")}
+                try:
+                    score_answer(question, initial, tracer)
+                except (ValueError, OSError) as exc:
+                    initial.update(outcome="error", error=f"{stage}: {exc}")
+            row["single_pass"] = {k: initial[k] for k in ("outcome", "answer", "answer_ms", "grade", "error")
+                                  if k in initial}
             row["initial_source_count"] = len(row["results"])
             stage = "answer review"
             started = time.monotonic()
@@ -171,7 +177,7 @@ def evaluate_question(question, retrieve, tracer, prior=None, *, saved_retrieval
             row.update(answer=answer, results=sources, review=review, answer_ms=row["answer_ms"] + row["review_ms"])
             row["matched_documents"] = sorted(expected.intersection(r["doc_id"] for r in sources))
             stage = "final grading"
-            if answer == initial["answer"]:
+            if answer == initial["answer"] and initial["outcome"] in {"pass", "fail"}:
                 row.update({k: initial[k] for k in ("grade", "correct", "citations_supported", "outcome")})
                 row.update(grade_ms=0, reused_grade=True)
             else:
