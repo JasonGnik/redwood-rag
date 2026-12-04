@@ -207,8 +207,11 @@ Run `python agent.py` after saving your keys.
 In **Evaluation → Answers and citations**, run or inspect the fixed 20-question development sample.
 The CLI equivalent is `python eval_answers.py`. This uses the first 20 questions of the
 seed-42 shuffled development split. Each answer uses the playground’s top five hybrid
-chunk hits (75% keyword, 25% vector). GPT-5.6 Luna at low reasoning effort drafts
-the answer and reviews it against the original question and evidence. The reviewer
+chunk hits (75% keyword, 25% vector). GPT-6.2 Sol at low reasoning effort breaks
+the question into requested parts, chooses the applicable source records, and
+finds numbered source ranges for each part. Python copies the cited text from the
+original record. Luna writes the answer from those excerpts and reviews it against
+the original question and evidence. The reviewer
 can accept, revise using the current sources, or issue one focused query. When
 the follow-up finds new sources, Luna writes a final answer using the combined
 evidence. Source numbers stay stable across the two searches.
@@ -222,6 +225,11 @@ Each run saves its settings, questions, evidence, generated answers, and verdict
 under `data/answer_evaluations/`. Progress is saved after each graded question.
 The evaluation generates fresh answers. Interactive use can reuse the last
 verified answer in the session for identical question, passages, model, and instructions.
+
+Use `--full-development` for all 104 development questions. To isolate answer
+changes from retrieval changes, pass a saved development answer report using
+`--retrieval-report PATH`. This uses the saved first-search contexts and generates
+fresh answers and grades. Replay runs omit follow-up searches.
 
 ### Latest orchestration experiment
 
