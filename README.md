@@ -136,8 +136,9 @@ document titles and openings. It downloads two pinned ONNX models from Hugging
 Face. Use an x86 CPU with AVX2 for the quantized reranker. Hybrid search expands
 the query, combines SQLite FTS5 and dense candidates, and reranks passages before
 selecting distinct source records. The playground lists the index in its local
-index selector. Its evaluation uses whole records and grades the cited answers
-against the existing development rubric. Both evaluation commands save row-level
+index selector. It answers from whole records using Sol and falls back to Luna
+when the primary generation fails. Evaluation grades the citations and facts
+with Luna and the existing development rubric. Both commands save row-level
 reports to `data/answer_evaluations/`. The prepared index is the default when
 no Supabase backend or explicit index is selected.
 

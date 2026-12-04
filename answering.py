@@ -43,6 +43,7 @@ Use an empty missing string except for partial. Do not use outside knowledge."""
 
 
 ANSWER_MODEL = "gpt-5.6-luna"
+PARENT_ANSWER_MODEL = "gpt-6.2-sol"
 
 
 def codex_structured(payload, instructions, schema_type, model, *, timeout=120):
@@ -97,12 +98,18 @@ def codex_answer(question, results):
 
 
 def answer_question(question, results, tracer, *, source_spans=False):
+    model = PARENT_ANSWER_MODEL if source_spans else ANSWER_MODEL
     with tracer.span("answer-generation", {
-        "provider": "codex-cli", "model": ANSWER_MODEL, "question": question, "chunk_ids": [row["chunk_id"] for row in results],
+        "provider": "codex-cli", "model": model, "question": question, "chunk_ids": [row["chunk_id"] for row in results],
     }) as span:
         if source_spans:
             from grounded_answer import grounded_answer
-            answer = grounded_answer(question, results)
+            try:
+                answer = grounded_answer(question, results, model=model)
+            except ValueError as error:
+                with tracer.span("answer-generation-fallback", {"model": ANSWER_MODEL, "reason": str(error)}):
+                    answer = grounded_answer(question, results, model=ANSWER_MODEL)
+                span["model_used"] = ANSWER_MODEL
         else:
             answer = codex_answer(question, results)
         claim_count = len(answer.claims) if answer.status in {"answered", "partial"} else 0

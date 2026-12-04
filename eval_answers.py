@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
 
-from answering import ANSWER_MODEL, answer_question, codex_structured, review_answer
+from answering import ANSWER_MODEL, PARENT_ANSWER_MODEL, answer_question, codex_structured, review_answer
 from document_context import whole_documents
 from eval_retrieval import load_questions
 from retrieval import DATA_DIR
@@ -210,13 +210,14 @@ def run_answer_eval(retriever, progress=None, *, full_documents=False, single_pa
     now = datetime.now(timezone.utc)
     report = {
         "run_id": f"{now:%Y%m%dT%H%M%SZ}_{uuid4().hex[:8]}", "created_at": now.isoformat(),
-        "index": retriever.manifest, "answer_model": ANSWER_MODEL, "grader_model": GRADER_MODEL,
+        "index": retriever.manifest, "answer_model": PARENT_ANSWER_MODEL if source_spans else ANSWER_MODEL,
+        "grader_model": GRADER_MODEL,
         "answer_context": "Whole documents" if full_documents else "Matched chunks",
         "reasoning_effort": "low", "split": "dev", "top_k": top_k, "vector_weight": 0.25,
         "question_ids": [q["question_id"] for q in questions], "rows": [],
     }
     if source_spans:
-        report["answer_method"] = "Cited source spans"
+        report.update(answer_method="Cited source spans", fallback_answer_model=ANSWER_MODEL)
     else:
         report.update(audit_scope="failed answers", evidence_auditor_model=GRADER_MODEL,
                       review_model=ANSWER_MODEL, max_extra_searches=1)

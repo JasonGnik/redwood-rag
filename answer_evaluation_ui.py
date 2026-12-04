@@ -7,6 +7,7 @@ from statistics import median
 import streamlit as st
 
 from supabase_store import index_version
+from answering import PARENT_ANSWER_MODEL
 from eval_answers import ANSWER_MODEL, GRADER_MODEL, REPORT_DIR, run_answer_eval
 
 
@@ -17,7 +18,7 @@ def render_answer_evaluation(selected, manifest, get_retriever):
         return
     parent_search = manifest.get("backend") == "parent-search"
     if parent_search:
-        st.caption(f"New runs use whole documents and {ANSWER_MODEL} for cited answers and independent grading.")
+        st.caption(f"New runs use whole documents, {PARENT_ANSWER_MODEL} with {ANSWER_MODEL} fallback for answers, and {GRADER_MODEL} for grading.")
         context = "Whole documents"
     else:
         st.caption(f"New runs use {ANSWER_MODEL} for drafting, evidence review, follow-up queries, and independent grading.")

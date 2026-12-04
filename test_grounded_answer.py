@@ -1,10 +1,26 @@
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
+from answering import ANSWER_MODEL, PARENT_ANSWER_MODEL, Answer, answer_question
 from grounded_answer import GroundedAnswer, grounded_answer
+from tracing import Tracer
 
 
 class GroundedAnswerTests(unittest.TestCase):
+    def test_parent_answer_uses_luna_if_primary_generation_fails(self):
+        tracer = Tracer(Path("/dev/null"))
+        tracer.client = None
+        source = {"chunk_id": "policy:1:full", "text": "Rotate tokens quarterly."}
+        draft = Answer(status="answered", missing="", claims=[
+            {"statement": "Rotate quarterly.", "passage": 1, "quote": "Rotate tokens quarterly."},
+        ])
+        with patch("grounded_answer.grounded_answer", side_effect=[ValueError("timeout"), draft]) as generate:
+            answer = answer_question("How often?", [source], tracer, source_spans=True)
+        self.assertEqual([call.kwargs["model"] for call in generate.call_args_list],
+                         [PARENT_ANSWER_MODEL, ANSWER_MODEL])
+        self.assertEqual(answer, draft.model_dump())
+
     def test_source_span_copies_original_text_across_lines(self):
         source = {"text": "Rotation Policy\n\nRotate tokens quarterly.\nRecord the rotation date."}
         draft = GroundedAnswer(status="answered", missing="", claims=[

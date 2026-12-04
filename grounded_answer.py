@@ -71,9 +71,10 @@ def source_lines(text):
     return ranges
 
 
-def grounded_answer(question, results):
+def grounded_answer(question, results, *, model=None):
     from answering import ANSWER_MODEL, Answer, CitedClaim, codex_structured
 
+    model = model or ANSWER_MODEL
     ranges = [source_lines(row["text"]) for row in results]
     documents = [
         {"passage": passage, "lines": {
@@ -82,11 +83,11 @@ def grounded_answer(question, results):
         for passage, (row, offsets) in enumerate(zip(results, ranges, strict=True), 1)
     ]
     payload = {"question": question, "documents": documents}
-    draft = codex_structured(payload, PROMPT, GroundedAnswer, ANSWER_MODEL, timeout=240)
+    draft = codex_structured(payload, PROMPT, GroundedAnswer, model, timeout=240)
     if draft.status != "off_topic":
         try:
             revised = codex_structured({**payload, "draft": draft.model_dump()}, REVISION_PROMPT,
-                                       GroundedAnswer, ANSWER_MODEL, timeout=240)
+                                       GroundedAnswer, model, timeout=240)
         except ValueError:
             revised = None
         if (

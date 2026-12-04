@@ -9,7 +9,8 @@ from pathlib import Path
 import streamlit as st
 
 from source_ui import render_cited_answer, render_results
-from answering import ANSWER_MODEL, INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, answer_question, review_answer
+from answering import (ANSWER_MODEL, PARENT_ANSWER_MODEL, INSTRUCTIONS, REVIEW_INSTRUCTIONS,
+                       FINAL_INSTRUCTIONS, answer_question, review_answer)
 from answer_evaluation_ui import render_answer_evaluation
 from build_index import build
 from eval_retrieval import load_questions
@@ -161,6 +162,7 @@ with st.sidebar:
                          placeholder="Choose a question", on_change=use_benchmark_question)
     with st.expander("Search settings"):
         parent_search = manifest.get("backend") == "parent-search"
+        answer_model = PARENT_ANSWER_MODEL if parent_search else ANSWER_MODEL
         keyword_label = "Postgres keyword" if manifest.get("backend") == "supabase" else "BM25 keyword"
         mode = st.selectbox("Search method", ["Hybrid", keyword_label, "Vector semantic"])
         balance_label = "Hybrid search balance" if parent_search else "Vector contribution in hybrid search"
@@ -206,7 +208,7 @@ if submitted:
                     if answer_context == "Whole documents":
                         results = whole_documents(results, retriever.tracer)
                     key = (question.strip(), selected, search_mode, int(top_k), vector_percent, answer_context, parent_search,
-                           ANSWER_MODEL, INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, tuple(
+                           answer_model, INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, tuple(
                         (r["chunk_id"], r["text"], r.get("matched_excerpt")) for r in results
                     ))
                     cached = st.session_state.get("last_cited_answer")
@@ -214,10 +216,10 @@ if submitted:
                         answer = cached["answer"]
                         results, review = cached["results"], cached["review"]
                         reused_answer = True
-                        with retriever.tracer.span("reuse-verified-answer", {"model_name": ANSWER_MODEL}) as span:
+                        with retriever.tracer.span("reuse-verified-answer", {"model_name": answer_model}) as span:
                             span["output"] = {"status": answer["status"]}
                     else:
-                        with st.spinner(f"Writing and checking the answer with {ANSWER_MODEL}…"):
+                        with st.spinner("Writing and checking the answer…"):
                             try:
                                 if parent_search:
                                     answer = answer_question(question.strip(), results, retriever.tracer, source_spans=True)
@@ -253,7 +255,7 @@ if submitted:
                 "parent_search": parent_search,
                 "latency_ms": elapsed_ms, "trace": trace, "trace_url": trace_url,
                 "langfuse_configured": retriever.tracer.client is not None,
-                "answer_context": answer_context, "review": review, "answer": answer, "answer_error": answer_error, "reused_answer": reused_answer, "answer_model": ANSWER_MODEL, "search_stages": search_trace.get("stages", []),
+                "answer_context": answer_context, "review": review, "answer": answer, "answer_error": answer_error, "reused_answer": reused_answer, "answer_model": answer_model, "search_stages": search_trace.get("stages", []),
             }
         except ValueError as error:
             st.error(str(error))
@@ -299,7 +301,7 @@ if run and run["index"] == selected:
         if run.get("answer"):
             st.caption(f"Context: {run.get('answer_context', 'Matched chunks')} · {len(run['results'])} sources")
         if run.get("answer_model") and run.get("answer"):
-            st.caption(f"Answer model: {run['answer_model']}" + (" · reused verified answer" if run.get("reused_answer") else ""))
+            st.caption(f"Primary answer model: {run['answer_model']}" + (" · reused verified answer" if run.get("reused_answer") else ""))
         if review := run.get("review"):
             st.write(f"Review · {review['action']} · {review['reason']}")
             if review.get("rejected_edit") or review.get("rejected_final"):
