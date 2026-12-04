@@ -132,6 +132,8 @@ def score_answer(question, row, tracer):
 
 def evaluate_question(question, retrieve, tracer, prior=None):
     row = {key: question[key] for key in ("question_id", "question", "gold_answer", "answer_facts")}
+    expected = set(question["expected_doc_ids"])
+    row["expected_documents"] = sorted(expected)
     stage = "initial retrieval"
     with tracer.span("answer-evaluation", {"question_id": question["question_id"]}) as root:
         try:
@@ -139,12 +141,16 @@ def evaluate_question(question, retrieve, tracer, prior=None):
                 started = time.monotonic()
                 row["results"] = retrieve(question["question"])
                 row["retrieval_ms"] = round((time.monotonic() - started) * 1000)
+            else:
+                row.update({k: prior[k] for k in ("results", "retrieval_ms")})
+            row["initial_matched_documents"] = sorted(expected.intersection(r["doc_id"] for r in row["results"]))
+            if prior is None:
                 stage = "answer-generation"
                 started = time.monotonic()
                 row["answer"] = answer_question(question["question"], row["results"], tracer)
                 row["answer_ms"] = round((time.monotonic() - started) * 1000)
             else:
-                row.update({k: prior[k] for k in ("results", "retrieval_ms", "answer", "answer_ms")})
+                row.update({k: prior[k] for k in ("answer", "answer_ms")})
                 row["single_pass_trace_id"] = prior.get("trace_id")
             initial = dict(row)
             stage = "single-pass grading"
@@ -159,8 +165,6 @@ def evaluate_question(question, retrieve, tracer, prior=None):
             answer, sources, review = review_answer(question["question"], row["answer"], row["results"], retrieve, tracer)
             row["review_ms"] = round((time.monotonic() - started) * 1000)
             row.update(answer=answer, results=sources, review=review, answer_ms=row["answer_ms"] + row["review_ms"])
-            expected = set(question["expected_doc_ids"])
-            row["expected_documents"] = sorted(expected)
             row["matched_documents"] = sorted(expected.intersection(r["doc_id"] for r in sources))
             stage = "final grading"
             if answer == initial["answer"]:

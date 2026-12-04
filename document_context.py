@@ -27,6 +27,7 @@ def whole_documents(hits, tracer):
             sources.append({
                 **hit, "chunk_id": f"{hit['doc_id']}:{hit['source_row']}:full",
                 "matched_chunk_id": hit["chunk_id"], "char_start": 0, "char_end": len(text),
+                "matched_excerpt": text[hit["char_start"]:hit["char_end"]] if "char_start" in hit else "",
                 "text": f"{doc['title']}\n\n{text}",
             })
         span["output"] = [{"source": s["chunk_id"], "matched_chunk": s["matched_chunk_id"],

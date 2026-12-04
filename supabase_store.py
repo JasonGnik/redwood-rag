@@ -1,10 +1,15 @@
 """Connection to FirstAgent's private tables on hosted Postgres."""
 
 import os
+from collections import Counter
+from math import log
 from pathlib import Path
 
 import psycopg
 from dotenv import load_dotenv
+
+
+HYBRID_KEYWORD_CANDIDATES = 300
 
 
 def connect(*, admin=False):
@@ -26,11 +31,14 @@ def cloud_index():
 
 def cloud_manifest():
     with connect() as db:
-        row = db.execute("select manifest from search_index where name='firstagent' and ready").fetchone()
+        row = db.execute("""select manifest, imported_chunks, average_chunk_tokens, common_term_idf
+                            from search_index where name='firstagent' and ready""").fetchone()
     if not row:
         raise ValueError("Supabase import is incomplete.")
     return {**row[0], "backend": "supabase", "project_ref": os.environ["FIRSTAGENT_SUPABASE_REF"],
-            "keyword_method": "PostgreSQL indexed candidates + BM25", "vector_method": "pgvector halfvec cosine"}
+            "keyword_method": "PostgreSQL full-text candidates + BM25",
+            "vector_method": "Exact pgvector halfvec cosine", "hybrid_method": "Parent BM25 + chunk cosine",
+            "imported_chunks": row[1], "average_chunk_tokens": row[2], "common_term_idf": row[3]}
 
 
 def index_version(path):
@@ -54,12 +62,119 @@ def fetch_chunks(db, ids):
         return {r["chunk_id"]: {**r, "backend": "supabase"} for r in cursor}
 
 
-def fetch_parents(row_ids):
+def _read_parents(db, row_ids):
     from psycopg.rows import dict_row
-    with connect() as db, db.cursor(row_factory=dict_row) as cur:
+    with db.cursor(row_factory=dict_row) as cur:
         cur.execute("select source_row,doc_id,title,content from documents where source_row=any(%s)", (row_ids,))
         records = {r["source_row"]: r for r in cur}
     return [records[i] for i in row_ids]
+
+
+def fetch_parents(row_ids):
+    with connect() as db:
+        return _read_parents(db, row_ids)
+
+
+def keyword_plan(query_words, frequencies, chunk_count, common_idf):
+    """Use all moderately selective terms for the OR filter, scoring with the full query."""
+    repeats = Counter(query_words)
+    weights = {}
+    for term, frequency in frequencies.items():
+        idf = (common_idf if frequency > chunk_count / 2
+               else log((chunk_count - frequency + 0.5) / (frequency + 0.5)))
+        weights[term] = repeats[term] * idf
+    terms = [term for term, frequency in frequencies.items() if frequency <= chunk_count / 10]
+    if not terms and frequencies:
+        terms = [min(frequencies, key=lambda term: (frequencies[term], term))]
+    return terms, weights
+
+
+def search_keywords(db, terms, weights, average_length, count):
+    if not terms:
+        return {}
+    return dict(db.execute("""
+        with candidates as materialized (
+            select chunk_id, regexp_split_to_array(trim(both ' ' from regexp_replace(
+                lower(chunk_text),'[^a-z0-9]+',' ','g')),' ') as tokens
+            from chunks where to_tsvector('simple', chunk_text) @@ to_tsquery('simple', %s)
+        )
+        select c.chunk_id, sum(w.idf * tf.n * 2.5 / (tf.n + 1.5 *
+            (0.25 + 0.75 * cardinality(c.tokens) / %s)))::float8 as score
+        from candidates c
+        cross join unnest(%s::text[], %s::float8[]) as w(term, idf)
+        cross join lateral (select cardinality(array_positions(c.tokens,w.term)) as n) tf
+        where tf.n > 0
+        group by c.chunk_id having sum(w.idf * tf.n) > 0
+        order by score desc,c.chunk_id limit %s
+        """, (" | ".join(terms), average_length, list(weights), list(weights.values()), count)).fetchall())
+
+
+def search_cosine(db, vector, count, keyword_ids):
+    """Search stored halfvecs directly and score lexical candidates in the same space."""
+    return db.execute("""
+        with query_vector as (select %s::extensions.halfvec as embedding),
+        nearest as materialized (
+            select c.chunk_id, c.source_row, c.embedding operator(extensions.<=>) q.embedding as distance
+            from chunks c cross join query_vector q order by distance,c.chunk_id limit %s
+        )
+        select chunk_id,source_row,distance from nearest
+        union all
+        select c.chunk_id,c.source_row,c.embedding operator(extensions.<=>) q.embedding
+        from chunks c cross join query_vector q
+        where c.chunk_id = any(%s) and c.chunk_id not in (select chunk_id from nearest)
+        order by distance,chunk_id
+        """, (vector, count, keyword_ids)).fetchall()
+
+
+def rank_hybrid(candidates, parents, weights, average_length, vector_weight, top_k):
+    """Score against each full parent, returning its strongest matching chunk."""
+    from retrieval import tokenize
+
+    lexical = {}
+    for parent in parents:
+        tokens = tokenize(f"{parent['title']}\n{parent['content']}")
+        frequencies = Counter(tokens)
+        length_penalty = 1.5 * (0.25 + 0.75 * len(tokens) / average_length)
+        lexical[parent["source_row"]] = sum(
+            idf * 2.5 * frequencies[term] / (frequencies[term] + length_penalty)
+            for term, idf in weights.items() if term in frequencies
+        )
+    lexical_max = max(lexical.values(), default=0) or 1
+    similarities = {key: max(0.0, 1 - distance) for key, _, distance in candidates}
+    cosine_max = max(similarities.values(), default=0) or 1
+    scored = [
+        (key, parent, (1 - vector_weight) * lexical[parent] / lexical_max
+         + vector_weight * similarities[key] / cosine_max)
+        for key, parent, _ in candidates
+    ]
+    ranked = []
+    seen = set()
+    for key, parent, score in sorted(scored, key=lambda row: (-row[2], -similarities[row[0]], row[0])):
+        if parent not in seen:
+            ranked.append((key, score))
+            seen.add(parent)
+            if len(ranked) == top_k:
+                break
+    return ranked
+
+
+def hosted_search_settings(mode, top_k, vector_weight):
+    """Return ranking settings and limits for keyword hits and nearest vector hits."""
+    from retrieval import CANDIDATES, RRF_CONSTANT
+
+    weight = {"bm25": 0, "vector": 1, "hybrid": vector_weight}[mode]
+    hybrid = 0 < weight < 1
+    keyword_limit = HYBRID_KEYWORD_CANDIDATES if hybrid else CANDIDATES
+    settings = {
+        "vector_weight": weight,
+        "keyword_candidates": max(keyword_limit, top_k) if weight < 1 else 0,
+        "vector_candidates": max(CANDIDATES, top_k) if weight > 0 else 0,
+    }
+    if hybrid:
+        settings["ranking_method"] = "normalized_parent_bm25_plus_chunk_cosine"
+    else:
+        settings.update(ranking_method="weighted_rrf", rrf_constant=RRF_CONSTANT)
+    return settings
 
 
 class SupabaseRetriever:
@@ -75,70 +190,49 @@ class SupabaseRetriever:
 
     def search(self, question, mode="hybrid", top_k=5, vector_weight=0.25):
         from pgvector import HalfVector
-        from retrieval import CANDIDATES, fuse, tokenize
+        from retrieval import CHUNK_TOKENS, OVERLAP_TOKENS, fuse, tokenize
         if mode not in {"bm25", "vector", "hybrid"} or not question.strip() or top_k < 1 or not 0 <= vector_weight <= 1:
             raise ValueError("Supply a question, a supported mode, a positive result count and a weight between 0 and 1.")
         if len(self.tokenizer.encode(question).ids) > 256:
             raise ValueError("Question exceeds the embedding model's 256-token window")
-        count = max(CANDIDATES, top_k)
+        settings = hosted_search_settings(mode, top_k, vector_weight)
+        weight = settings["vector_weight"]
+        keyword_count = settings["keyword_candidates"]
+        vector_count = settings["vector_candidates"]
+        hybrid = bool(keyword_count and vector_count)
         query_words = tokenize(question)
-        words = list(dict.fromkeys(query_words))
+        self.last_trace = None
         inputs = {"backend": "supabase", "project_ref": self.manifest["project_ref"], "question": question, "mode": mode,
-                  "top_k": top_k, "vector_weight": vector_weight, "candidates_per_search": count}
+                  "top_k": top_k, **settings}
         with self.tracer.span("retrieval", inputs) as trace, connect() as db:
-            with self.tracer.span("postgres-keywords", {"enabled": mode != "vector"}) as stage:
-                keyword = {}
-                if mode != "vector" and words:
-                    frequencies = db.execute("select term,chunk_count from search_terms where term=any(%s) "
-                                             "order by chunk_count,term", (words,)).fetchall()
-                    # The rarest matching terms identify candidates. Rank them with the full query.
-                    seeds = []
-                    matches = 0
-                    for term, frequency in frequencies:
-                        if seeds and (matches + frequency > 3000 or len(seeds) == 4):
-                            break
-                        seeds.append(term)
-                        matches += frequency
-                    if seeds:
-                        keyword = dict(db.execute("""
-                            with candidates as materialized (
-                                select chunk_id, regexp_split_to_array(trim(both ' ' from regexp_replace(
-                                    lower(chunk_text),'[^a-z0-9]+',' ','g')),' ') as tokens
-                                from chunks where to_tsvector('simple', chunk_text) @@ to_tsquery('simple', %s)
-                            ), weights as materialized (
-                                select t.term, s.average_chunk_tokens, count(*) * case
-                                  when t.chunk_count > s.imported_chunks / 2 then s.common_term_idf
-                                  else ln((s.imported_chunks-t.chunk_count+0.5)/(t.chunk_count+0.5)) end as idf
-                                from unnest(%s::text[]) as w(term)
-                                join search_terms t on t.term=w.term cross join search_index s
-                                where s.name='firstagent'
-                                group by t.term,t.chunk_count,s.average_chunk_tokens,s.common_term_idf,s.imported_chunks
-                            )
-                            select c.chunk_id,sum(w.idf * tf.n * 2.5 / (tf.n + 1.5 *
-                                (0.25 + 0.75 * cardinality(c.tokens) / w.average_chunk_tokens)))::float8 as score
-                            from candidates c cross join weights w
-                            cross join lateral (select cardinality(array_positions(c.tokens,w.term)) as n) tf
-                            where tf.n>0 group by c.chunk_id order by score desc,c.chunk_id limit %s
-                            """, (" | ".join(seeds), query_words, count)).fetchall())
-                    stage["candidate_terms"] = seeds
+            keyword, weights = {}, {}
+            with self.tracer.span("postgres-keywords", {"enabled": bool(keyword_count)}) as stage:
+                if keyword_count and query_words:
+                    frequencies = dict(db.execute("select term,chunk_count from search_terms where term=any(%s)",
+                                                  (list(dict.fromkeys(query_words)),)).fetchall())
+                    terms, weights = keyword_plan(query_words, frequencies, self.manifest["imported_chunks"],
+                                                  self.manifest["common_term_idf"])
+                    keyword = search_keywords(db, terms, weights, self.manifest["average_chunk_tokens"], keyword_count)
+                    stage["candidate_terms"] = terms
                 stage["output"] = keyword
-            with self.tracer.span("pgvector-cosine", {"enabled": mode != "bm25"}) as stage:
-                distances = {}
-                if mode != "bm25":
+            candidates = []
+            with self.tracer.span("pgvector-cosine", {"enabled": bool(vector_count)}) as stage:
+                if vector_count:
                     vector = HalfVector(self.embedding([question])[0]).to_text()
-                    pool_size = max(200, count)
-                    db.execute("select set_config('hnsw.ef_search',%s,true)", (str(min(pool_size, 1000)),))
-                    distances = dict(db.execute("""with candidates as materialized (
-                        select chunk_id,embedding from chunks order by
-                        (extensions.binary_quantize(embedding)::bit(384)) operator(extensions.<~>)
-                        (extensions.binary_quantize(%s::extensions.halfvec)::bit(384)) limit %s)
-                        select chunk_id, embedding operator(extensions.<=>) %s::extensions.halfvec as distance
-                        from candidates order by distance,chunk_id limit %s""", (vector, pool_size, vector, count)).fetchall())
+                    candidates = search_cosine(db, vector, vector_count, list(keyword))
+                distances = {key: distance for key, _, distance in candidates}
                 stage["output"] = distances
-            with self.tracer.span("weighted-rrf", {"vector_weight": vector_weight}) as stage:
-                weight = {"bm25": 0, "vector": 1, "hybrid": vector_weight}[mode]
-                ranked = fuse(keyword, distances, weight, top_k)
-                chunks = fetch_chunks(db, [key for key, score in ranked])
+            with self.tracer.span("rank-chunks", {"distinct_parents": hybrid}) as stage:
+                if hybrid:
+                    parents = _read_parents(db, list(dict.fromkeys(parent for _, parent, _ in candidates)))
+                    # Estimate the full-document average from the imported chunk stats and stride.
+                    stride_fraction = (CHUNK_TOKENS - OVERLAP_TOKENS) / CHUNK_TOKENS
+                    average_length = (self.manifest["average_chunk_tokens"] * self.manifest["imported_chunks"]
+                                      * stride_fraction / self.manifest["document_count"])
+                    ranked = rank_hybrid(candidates, parents, weights, average_length, weight, top_k)
+                else:
+                    ranked = fuse(keyword, distances, weight, top_k)
+                chunks = fetch_chunks(db, [key for key, _ in ranked])
                 results = [{**chunks[key], "score": score, "bm25_score": None, "keyword_score": keyword.get(key),
                             "vector_distance": distances.get(key)} for key, score in ranked]
                 stage["output"] = results

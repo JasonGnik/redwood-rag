@@ -22,15 +22,20 @@ character offsets, and 384-dimensional pgvector half-precision embeddings.
 Four embedded NUL characters in two source records are represented by the visible ␀ glyph
 in Postgres. This substitution preserves character offsets. The originals remain in the import files.
 
-Hosted search uses PostgreSQL full-text indexing to find candidates from the least
-frequent query terms, BM25 scoring against the full query, and a binary HNSW vector index followed by cosine
-scoring with the half-precision vectors. Weighted reciprocal rank fusion combines
-the candidates. The app embeds the question locally with MiniLM. A read-only
+Hosted search uses a PostgreSQL full-text OR filter over the query terms that each
+occur in at most 10% of chunks. It falls back to the least frequent known query
+term for queries with only common terms. BM25 scores candidates against the full
+query. Vector search computes exact cosine on the existing half-precision vectors.
+Hybrid search takes up to 300 keyword hits and 50 vector hits, combines normalized
+whole-document BM25 with normalized chunk cosine, and returns the best chunk for
+each ranked source record. The app embeds the question locally with MiniLM. A read-only
 server-side role accesses the tables over TLS. The local app and existing Langfuse
 integration record the remote search stages, source IDs, context selection, and answers.
 The local files and Chroma index remain available for repeatable baseline comparisons.
 
-By default, hosted answers use the distinct complete documents behind the five chunk hits.
+By default, hosted hybrid answers use the complete documents behind the five ranked
+chunks. The answer model also receives each matched excerpt as a pointer to the
+relevant section of its document.
 **Search settings → Context for answering** and **Evaluation → Context for evaluation**
 also support the matched chunks. Reports retain their backend and context settings.
 To repeat a migration, `import_supabase.py` resumes the local baseline import using the

@@ -198,7 +198,7 @@ if submitted:
                         results = whole_documents(results, retriever.tracer)
                     key = (question.strip(), selected, search_mode, int(top_k), vector_percent, answer_context,
                            ANSWER_MODEL, INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, tuple(
-                        (r["chunk_id"], r["text"]) for r in results
+                        (r["chunk_id"], r["text"], r.get("matched_excerpt")) for r in results
                     ))
                     cached = st.session_state.get("last_cited_answer")
                     if cached and cached["key"] == key:

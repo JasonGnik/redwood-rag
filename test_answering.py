@@ -36,6 +36,15 @@ class AnswerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.generate(status="partial")
 
+    def test_unique_quote_can_recover_a_wrong_passage_number(self):
+        self.results.insert(0, {"chunk_id": "other", "text": "A different policy."})
+        self.assertEqual(self.generate()["claims"][0]["passage"], 2)
+
+    def test_ambiguous_quote_cannot_recover_a_wrong_passage_number(self):
+        self.results.insert(0, {"chunk_id": "other", "text": "A different policy."})
+        self.results.append({"chunk_id": "also", "text": "The other renewal period is 18 months."})
+        self.assertEqual(self.generate()["status"], "insufficient")
+
 
 class ReviewTests(unittest.TestCase):
     def setUp(self):
@@ -102,3 +111,36 @@ class ReviewTests(unittest.TestCase):
         answer, _, details = self.run_review(Review(action="revise", reason="Added owner", query="", replacement=invalid))
         self.assertEqual(answer, self.draft)
         self.assertIn("citation", details["rejected_edit"])
+
+    def test_review_rejects_rebinding_quote_from_another_project(self):
+        from answering import Review
+        self.sources = [
+            {"chunk_id": "project-a", "text": "Project A. Retain backups for 24 hours."},
+            {"chunk_id": "project-b", "text": "Project B. Retain backups for 48 hours."},
+        ]
+        self.draft = Answer(status="answered", missing="", claims=[{
+            "passage": 1, "statement": "Project A retains backups for 24 hours.",
+            "quote": "Retain backups for 24 hours.",
+        }]).model_dump()
+        edit = Answer(status="answered", missing="", claims=[{
+            "passage": 1, "statement": "Project A retains backups for 48 hours.",
+            "quote": "Retain backups for 48 hours.",
+        }])
+        decision = Review(action="revise", reason="Change retention window", query="", replacement=edit)
+        answer, sources, details = self.run_review(decision)
+        self.assertEqual(answer, self.draft)
+        self.assertEqual(sources, self.sources)
+        self.assertIn("citation", details["rejected_edit"])
+
+    def test_final_rejects_rebinding_quote_after_second_search(self):
+        from answering import Review
+        decision = Review(action="search", reason="Missing owner", query="certificate owner", replacement=self.draft)
+        extra = {"chunk_id": "two", "text": "The other certificate. Owner is Pat."}
+        self.retrieve.return_value = [extra]
+        final = Answer(status="answered", missing="", claims=self.draft["claims"] + [
+            {"passage": 1, "statement": "Pat owns it.", "quote": "Owner is Pat."},
+        ])
+        answer, sources, details = self.run_review(decision, final)
+        self.assertEqual(answer, self.draft)
+        self.assertEqual(sources, self.sources + [extra])
+        self.assertIn("citation", details["rejected_final"])
