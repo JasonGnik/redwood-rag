@@ -152,6 +152,8 @@ def render_answer_evaluation(selected, manifest, get_retriever):
                     st.caption(f"First-draft grade · {row['single_pass']['grade']['summary']}")
                 if review.get("rejected_edit") or review.get("rejected_final"):
                     st.caption("An edit failed citation validation. The previous cited answer was retained at that step.")
+                if reason := review.get("retained_draft_reason"):
+                    st.caption(f"The earlier draft was retained. {reason}")
                 if review["action"] == "search":
                     st.caption(f"Follow-up query · {review['query']} · {len(review['added_sources'])} new sources")
             if row.get("expected_documents") and "matched_documents" in row:
