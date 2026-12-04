@@ -27,6 +27,27 @@ class GradeTests(unittest.TestCase):
 
 
 class PairedEvalTests(unittest.TestCase):
+    def test_saved_retrieval_uses_first_search_sources_and_generates_a_fresh_answer(self):
+        tracer = Tracer(Path("/dev/null"))
+        tracer.client = None
+        question = {"question_id": "q", "question": "Duration?", "gold_answer": "18 months",
+                    "answer_facts": ["18 months"], "expected_doc_ids": ["guide"]}
+        sources = [{"doc_id": "guide", "chunk_id": "guide:1", "text": "18 months"},
+                   {"doc_id": "other", "chunk_id": "other:1", "text": "Another policy."}]
+        saved = {"results": sources, "initial_source_count": 1, "retrieval_ms": 10, "answer": "old answer"}
+        answer = {"status": "answered", "claims": [{"passage": 1, "statement": "18 months",
+                                                    "quote": "18 months"}], "missing": ""}
+        grade = Grade(facts=[{"number": 1, "verdict": "covered", "reason": ""}],
+                      citations=[{"number": 1, "verdict": "supported", "reason": ""}],
+                      other_errors=[], summary="Correct.")
+        with patch("eval_answers.answer_question", return_value=answer) as generate, patch(
+            "eval_answers.review_answer", return_value=(answer, sources[:1], {"action": "accept"})
+        ), patch("eval_answers.grade_answer", return_value=grade):
+            row = evaluate_question(question, self.fail, tracer, saved_retrieval=saved)
+        generate.assert_called_once_with(question["question"], sources[:1], tracer)
+        self.assertEqual(row["outcome"], "pass")
+        self.assertEqual(row["answer"], answer)
+
     def test_unchanged_answer_reuses_grade_and_review_has_no_benchmark_labels(self):
         tracer = Tracer(Path("/dev/null"))
         tracer.client = None

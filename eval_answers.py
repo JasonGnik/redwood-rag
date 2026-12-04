@@ -1,4 +1,4 @@
-"""Grade the playground's answers on a fixed 20-question development sample."""
+"""Grade the playground's answers on the fixed sample or full development split."""
 
 import argparse
 import json
@@ -12,11 +12,12 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
 
-from answering import ANSWER_MODEL, answer_question, codex_structured, review_answer
+from answering import ANSWER_MODEL, EVIDENCE_MODEL, answer_question, codex_structured, review_answer
 from document_context import whole_documents
 from eval_retrieval import load_questions
 from retrieval import DATA_DIR
 from supabase_store import make_retriever
+from tracing import Tracer
 
 
 GRADER_MODEL = ANSWER_MODEL
@@ -130,19 +131,22 @@ def score_answer(question, row, tracer):
     row["outcome"] = "pass" if row["correct"] and row["citations_supported"] is True else "fail"
 
 
-def evaluate_question(question, retrieve, tracer, prior=None):
+def evaluate_question(question, retrieve, tracer, prior=None, *, saved_retrieval=None):
     row = {key: question[key] for key in ("question_id", "question", "gold_answer", "answer_facts")}
     expected = set(question["expected_doc_ids"])
     row["expected_documents"] = sorted(expected)
     stage = "initial retrieval"
     with tracer.span("answer-evaluation", {"question_id": question["question_id"]}) as root:
         try:
-            if prior is None:
+            saved = prior if prior is not None else saved_retrieval
+            if saved is None:
                 started = time.monotonic()
                 row["results"] = retrieve(question["question"])
                 row["retrieval_ms"] = round((time.monotonic() - started) * 1000)
             else:
-                row.update({k: prior[k] for k in ("results", "retrieval_ms")})
+                row.update({k: saved[k] for k in ("results", "retrieval_ms")})
+                if saved_retrieval is not None and "initial_source_count" in saved_retrieval:
+                    row["results"] = row["results"][:saved_retrieval["initial_source_count"]]
             row["initial_matched_documents"] = sorted(expected.intersection(r["doc_id"] for r in row["results"]))
             if prior is None:
                 stage = "answer-generation"
@@ -184,23 +188,48 @@ def evaluate_question(question, retrieve, tracer, prior=None):
     return row
 
 
-def run_answer_eval(retriever, progress=None, *, full_documents=False, single_pass_report=None):
-    if not retriever.manifest["full_corpus"]:
+def run_answer_eval(retriever, progress=None, *, full_documents=False, single_pass_report=None,
+                    full_development=False, retrieval_report=None, workers=3):
+    if retrieval_report is None and not retriever.manifest["full_corpus"]:
         raise ValueError("Select a full-corpus index.")
     # load_questions already shuffles with seed 42 before reserving the test split.
-    questions = load_questions("dev")[:20]
+    questions = load_questions("dev")
+    if not full_development:
+        questions = questions[:20]
+    expected_count = 104 if full_development else 20
+    if len(questions) != expected_count:
+        raise ValueError(f"Expected {expected_count} development questions.")
+    question_ids = [q["question_id"] for q in questions]
+    saved_rows = {}
+    if retrieval_report is not None:
+        if single_pass_report is not None or retrieval_report.get("split") != "dev":
+            raise ValueError("Replay a development retrieval report without a single-pass baseline.")
+        saved_rows = {row["question_id"]: row for row in retrieval_report["rows"]}
+        if any(q["question_id"] not in saved_rows or "results" not in saved_rows[q["question_id"]]
+               or saved_rows[q["question_id"]]["question"] != q["question"] for q in questions):
+            raise ValueError("The retrieval report needs saved contexts for all selected development questions.")
+        tracer = Tracer(DATA_DIR / "traces.jsonl")
+        manifest = retrieval_report.get("index", {"backend": "saved retrieval", "full_corpus": True})
+    else:
+        tracer = retriever.tracer
+        manifest = retriever.manifest
     now = datetime.now(timezone.utc)
     report = {
         "run_id": f"{now:%Y%m%dT%H%M%SZ}_{uuid4().hex[:8]}", "created_at": now.isoformat(),
-        "index": retriever.manifest, "answer_model": ANSWER_MODEL, "grader_model": GRADER_MODEL,
+        "index": manifest, "answer_model": ANSWER_MODEL, "grader_model": GRADER_MODEL,
+        "evidence_model": EVIDENCE_MODEL,
         "audit_scope": "failed answers", "evidence_auditor_model": GRADER_MODEL,
         "review_model": ANSWER_MODEL, "max_extra_searches": 1,
         "answer_context": "Whole documents" if full_documents else "Matched chunks",
         "reasoning_effort": "low", "split": "dev", "top_k": 5, "vector_weight": 0.25,
-        "question_ids": [q["question_id"] for q in questions], "rows": [],
+        "question_ids": question_ids, "rows": [],
     }
-    if len(questions) != 20:
-        raise ValueError("Expected 20 development questions.")
+    if retrieval_report is not None:
+        report.update(
+            retrieval_replay=retrieval_report["run_id"],
+            answer_context=retrieval_report["answer_context"], top_k=retrieval_report["top_k"],
+            vector_weight=retrieval_report["vector_weight"], max_extra_searches=0,
+        )
     REPORT_DIR.mkdir(exist_ok=True)
     path = REPORT_DIR / (report["run_id"] + ".json")
     rows = {}
@@ -222,12 +251,13 @@ def run_answer_eval(retriever, progress=None, *, full_documents=False, single_pa
             hits = retriever.search(query, "hybrid", report["top_k"], report["vector_weight"])
             return whole_documents(hits, retriever.tracer) if full_documents else hits
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = []
         for q in questions:
             prior = prior_rows.get(q["question_id"])
-            futures.append(pool.submit(evaluate_question, q, retrieve, retriever.tracer,
-                                       prior if prior and "answer" in prior else None))
+            futures.append(pool.submit(evaluate_question, q, retrieve if retrieval_report is None else None, tracer,
+                                       prior if prior and "answer" in prior else None,
+                                       saved_retrieval=saved_rows.get(q["question_id"])))
         for future in as_completed(futures):
             row = future.result()
             rows[row["question_id"]] = row
@@ -237,16 +267,23 @@ def run_answer_eval(retriever, progress=None, *, full_documents=False, single_pa
             pending.replace(path)
             if progress:
                 progress(len(rows), len(questions), row["question_id"], row["outcome"])
-    retriever.tracer.flush()
+    tracer.flush()
     return report
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--single-pass-report", type=Path, help="Reuse the exact drafts and grades of a matching single-pass run.")
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--single-pass-report", type=Path, help="Reuse the exact drafts and grades of a matching single-pass run.")
+    inputs.add_argument("--retrieval-report", type=Path, help="Replay saved first-search contexts with fresh answers and grades.")
+    parser.add_argument("--full-development", action="store_true", help="Evaluate all 104 development questions.")
+    parser.add_argument("--workers", type=int, default=3, help="Number of concurrent questions.")
     args = parser.parse_args()
     baseline = json.loads(args.single_pass_report.read_text()) if args.single_pass_report else None
-    retriever = make_retriever()
+    retrieval = json.loads(args.retrieval_report.read_text()) if args.retrieval_report else None
+    retriever = make_retriever() if retrieval is None else None
     report = run_answer_eval(retriever, lambda *args: print(*args, flush=True),
-                             full_documents=retriever.manifest.get("backend") == "supabase", single_pass_report=baseline)
+                             full_documents=bool(retriever and retriever.manifest.get("backend") == "supabase"),
+                             single_pass_report=baseline, full_development=args.full_development,
+                             retrieval_report=retrieval, workers=args.workers)
     print(REPORT_DIR / (report["run_id"] + ".json"))

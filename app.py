@@ -9,7 +9,8 @@ from pathlib import Path
 import streamlit as st
 
 from source_ui import render_cited_answer, render_results
-from answering import ANSWER_MODEL, DRAFT_INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, answer_question, review_answer
+from answer_evidence import COMPOSITION_INSTRUCTIONS, EVIDENCE_INSTRUCTIONS, PLAN_INSTRUCTIONS
+from answering import ANSWER_MODEL, EVIDENCE_MODEL, REVIEW_INSTRUCTIONS, answer_question, review_answer
 from answer_evaluation_ui import render_answer_evaluation
 from build_index import build
 from eval_retrieval import load_questions
@@ -197,7 +198,8 @@ if submitted:
                     if answer_context == "Whole documents":
                         results = whole_documents(results, retriever.tracer)
                     key = (question.strip(), selected, search_mode, int(top_k), vector_percent, answer_context,
-                           ANSWER_MODEL, DRAFT_INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, tuple(
+                           ANSWER_MODEL, EVIDENCE_MODEL, PLAN_INSTRUCTIONS, EVIDENCE_INSTRUCTIONS, COMPOSITION_INSTRUCTIONS,
+                           REVIEW_INSTRUCTIONS, tuple(
                         (r["chunk_id"], r["text"], r.get("matched_excerpt")) for r in results
                     ))
                     cached = st.session_state.get("last_cited_answer")
@@ -216,7 +218,10 @@ if submitted:
                                     return whole_documents(hits, retriever.tracer) if answer_context == "Whole documents" else hits
 
                                 answer, results, review = review_answer(question.strip(), answer, results, follow_up, retriever.tracer)
-                                st.session_state["last_cited_answer"] = {"key": key, "answer": answer, "results": results, "review": review}
+                                if review["action"] != "unavailable":
+                                    st.session_state["last_cited_answer"] = {
+                                        "key": key, "answer": answer, "results": results, "review": review,
+                                    }
                             except Exception as error:
                                 if answer is None:
                                     if not isinstance(error, ValueError):
