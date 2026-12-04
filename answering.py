@@ -102,7 +102,7 @@ def answer_question(question, results, tracer):
     }) as span:
         answer = codex_answer(question, results)
         claim_count = len(answer.claims) if answer.status in {"answered", "partial"} else 0
-        span["output"] = validated_answer(answer, results, discard_invalid=True)
+        span["output"] = validated_answer(answer, results, discard_invalid=True, repair_citations=True)
         discarded = claim_count - len(span["output"]["claims"])
         if discarded:
             span["discarded_claim_count"] = discarded
@@ -115,7 +115,8 @@ def claim_has_quote(claim, results):
             and quote in " ".join(results[claim.passage - 1]["text"].split()))
 
 
-def validated_answer(answer, results, *, discard_invalid=False):
+def validated_answer(answer, results, *, discard_invalid=False, repair_citations=False):
+    """Verify numbered quotes, with optional unique-quote repair for initial drafts."""
     if answer.status in {"off_topic", "insufficient"}:
         answer.claims = []
     else:
@@ -127,10 +128,11 @@ def validated_answer(answer, results, *, discard_invalid=False):
                 if quote in texts[claim.passage - 1]:
                     verified.append(claim)
                     continue
-                matches = [i for i, text in enumerate(texts, 1) if quote in text]
-                if len(matches) == 1:
-                    verified.append(claim.model_copy(update={"passage": matches[0]}))
-                    continue
+                if repair_citations:
+                    matches = [i for i, text in enumerate(texts, 1) if quote in text]
+                    if len(matches) == 1:
+                        verified.append(claim.model_copy(update={"passage": matches[0]}))
+                        continue
             if not discard_invalid:
                 raise ValueError("The model supplied a citation that could not be verified. Inspect the passages below.")
         if len(verified) < len(answer.claims):

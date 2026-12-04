@@ -10,7 +10,10 @@ from uuid import uuid4
 from pathlib import Path
 
 from retrieval import CANDIDATES, RRF_CONSTANT, DATA_DIR, INDEX_DIR
-from supabase_store import make_retriever
+from supabase_store import hosted_search_settings, make_retriever
+
+
+MODES = ("bm25", "vector", "hybrid")
 
 
 def load_questions(split="dev"):
@@ -25,8 +28,8 @@ def load_questions(split="dev"):
 def evaluate(retriever, questions, top_k=5, vector_weight=0.25, progress=None):
     summaries, details = [], []
     questions = [question for question in questions if question["expected_doc_ids"]]
-    completed, total = 0, len(questions) * 3
-    for mode in ["bm25", "vector", "hybrid"]:
+    completed, total = 0, len(questions) * len(MODES)
+    for mode in MODES:
         rows = []
         for question in questions:
             expected = set(question["expected_doc_ids"])
@@ -75,10 +78,16 @@ def run_evaluation(retriever, split="dev", top_k=5, vector_weight=0.25, progress
         retriever.tracer.flush()
     now = datetime.now(timezone.utc)
     run_id = f"{now:%Y%m%dT%H%M%SZ}_{uuid4().hex[:8]}"
+    if retriever.manifest.get("backend") == "supabase":
+        settings = {"search_settings": {
+            mode: hosted_search_settings(mode, top_k, vector_weight) for mode in MODES
+        }}
+    else:
+        settings = {"candidates_per_search": CANDIDATES, "rrf_constant": RRF_CONSTANT}
     report = {
         "run_id": run_id, "created_at": now.isoformat(),
         "split": split, "split_seed": 42, "vector_weight": vector_weight,
-        "candidates_per_search": CANDIDATES, "rrf_constant": RRF_CONSTANT,
+        **settings,
         "questions_sha256": hashlib.sha256((DATA_DIR / "eval_questions.jsonl").read_bytes()).hexdigest(),
         "index": retriever.manifest, "summary": summaries, "questions": details,
     }

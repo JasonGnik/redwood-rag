@@ -1,7 +1,13 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from eval_answers import Grade, grade_answer
+from streamlit.testing.v1 import AppTest
+
+from eval_answers import Grade, evaluate_question, grade_answer
+from tracing import Tracer
 
 
 class GradeTests(unittest.TestCase):
@@ -22,9 +28,6 @@ class GradeTests(unittest.TestCase):
 
 class PairedEvalTests(unittest.TestCase):
     def test_unchanged_answer_reuses_grade_and_review_has_no_benchmark_labels(self):
-        from pathlib import Path
-        from eval_answers import evaluate_question
-        from tracing import Tracer
         tracer = Tracer(Path("/dev/null"))
         tracer.client = None
         answer = {"status": "answered", "claims": [{"passage": 1, "statement": "18 months", "quote": "18 months"}],
@@ -48,9 +51,7 @@ class PairedEvalTests(unittest.TestCase):
         grader.assert_called_once()
 
     def test_evidence_audit_maps_selected_lines_back_to_the_original_source(self):
-        from pathlib import Path
         from eval_answers import EvidenceAudit, audit_sources
-        from tracing import Tracer
         tracer = Tracer(Path("/dev/null"))
         tracer.client = None
         q = {"question_id": "q", "question": "Who owns it?", "answer_facts": ["Pat owns it."]}
@@ -62,3 +63,39 @@ class PairedEvalTests(unittest.TestCase):
             audit.facts[0].lines = [3]
             with self.assertRaisesRegex(ValueError, "invalid source line"):
                 audit_sources(q, sources, tracer)
+
+
+class SavedAnswerEvaluationTests(unittest.TestCase):
+    def test_execution_error_without_final_document_coverage_renders(self):
+        def failed_retrieval(_):
+            raise ValueError("Retrieval unavailable")
+
+        manifest = {"full_corpus": True}
+        question = {
+            "question_id": "failed-retrieval", "question": "Where is the runbook?",
+            "gold_answer": "See the operations guide.", "answer_facts": [],
+            "expected_doc_ids": ["operations-guide"],
+        }
+        tracer = Tracer(Path("/dev/null"))
+        tracer.client = None
+        row = evaluate_question(question, failed_retrieval, tracer)
+        self.assertEqual(row["expected_documents"], ["operations-guide"])
+        self.assertNotIn("matched_documents", row)
+        report = {
+            "index": manifest, "answer_model": "draft", "grader_model": "grader",
+            "created_at": "fixture", "reasoning_effort": "low", "top_k": 5, "vector_weight": 0.25,
+            "question_ids": [row["question_id"]], "rows": [row],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "failed.json").write_text(json.dumps(report))
+            with patch("answer_evaluation_ui.REPORT_DIR", path):
+                app = AppTest.from_string(
+                    "from answer_evaluation_ui import render_answer_evaluation\n"
+                    "render_answer_evaluation('local', {'full_corpus': True}, None)\n"
+                ).run()
+
+        self.assertFalse(app.exception)
+        self.assertEqual([element.value for element in app.error], ["initial retrieval: Retrieval unavailable"])
+        self.assertIn(question["gold_answer"], [element.value for element in app.markdown])
+        self.assertFalse(any("Expected sources retrieved:" in element.value for element in app.caption))

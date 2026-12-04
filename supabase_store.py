@@ -158,6 +158,25 @@ def rank_hybrid(candidates, parents, weights, average_length, vector_weight, top
     return ranked
 
 
+def hosted_search_settings(mode, top_k, vector_weight):
+    """Return ranking settings and limits for keyword hits and nearest vector hits."""
+    from retrieval import CANDIDATES, RRF_CONSTANT
+
+    weight = {"bm25": 0, "vector": 1, "hybrid": vector_weight}[mode]
+    hybrid = 0 < weight < 1
+    keyword_limit = HYBRID_KEYWORD_CANDIDATES if hybrid else CANDIDATES
+    settings = {
+        "vector_weight": weight,
+        "keyword_candidates": max(keyword_limit, top_k) if weight < 1 else 0,
+        "vector_candidates": max(CANDIDATES, top_k) if weight > 0 else 0,
+    }
+    if hybrid:
+        settings["ranking_method"] = "normalized_parent_bm25_plus_chunk_cosine"
+    else:
+        settings.update(ranking_method="weighted_rrf", rrf_constant=RRF_CONSTANT)
+    return settings
+
+
 class SupabaseRetriever:
     def __init__(self):
         from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
@@ -171,24 +190,24 @@ class SupabaseRetriever:
 
     def search(self, question, mode="hybrid", top_k=5, vector_weight=0.25):
         from pgvector import HalfVector
-        from retrieval import CANDIDATES, CHUNK_TOKENS, OVERLAP_TOKENS, fuse, tokenize
+        from retrieval import CHUNK_TOKENS, OVERLAP_TOKENS, fuse, tokenize
         if mode not in {"bm25", "vector", "hybrid"} or not question.strip() or top_k < 1 or not 0 <= vector_weight <= 1:
             raise ValueError("Supply a question, a supported mode, a positive result count and a weight between 0 and 1.")
         if len(self.tokenizer.encode(question).ids) > 256:
             raise ValueError("Question exceeds the embedding model's 256-token window")
-        weight = {"bm25": 0, "vector": 1, "hybrid": vector_weight}[mode]
-        hybrid = 0 < weight < 1
-        vector_count = max(CANDIDATES, top_k)
-        keyword_count = max(HYBRID_KEYWORD_CANDIDATES, top_k) if hybrid else vector_count
+        settings = hosted_search_settings(mode, top_k, vector_weight)
+        weight = settings["vector_weight"]
+        keyword_count = settings["keyword_candidates"]
+        vector_count = settings["vector_candidates"]
+        hybrid = bool(keyword_count and vector_count)
         query_words = tokenize(question)
         self.last_trace = None
         inputs = {"backend": "supabase", "project_ref": self.manifest["project_ref"], "question": question, "mode": mode,
-                  "top_k": top_k, "vector_weight": weight, "keyword_candidates": keyword_count if weight < 1 else 0,
-                  "vector_candidates": vector_count if weight > 0 else 0}
+                  "top_k": top_k, **settings}
         with self.tracer.span("retrieval", inputs) as trace, connect() as db:
             keyword, weights = {}, {}
-            with self.tracer.span("postgres-keywords", {"enabled": weight < 1}) as stage:
-                if weight < 1 and query_words:
+            with self.tracer.span("postgres-keywords", {"enabled": bool(keyword_count)}) as stage:
+                if keyword_count and query_words:
                     frequencies = dict(db.execute("select term,chunk_count from search_terms where term=any(%s)",
                                                   (list(dict.fromkeys(query_words)),)).fetchall())
                     terms, weights = keyword_plan(query_words, frequencies, self.manifest["imported_chunks"],
@@ -197,8 +216,8 @@ class SupabaseRetriever:
                     stage["candidate_terms"] = terms
                 stage["output"] = keyword
             candidates = []
-            with self.tracer.span("pgvector-cosine", {"enabled": weight > 0}) as stage:
-                if weight > 0:
+            with self.tracer.span("pgvector-cosine", {"enabled": bool(vector_count)}) as stage:
+                if vector_count:
                     vector = HalfVector(self.embedding([question])[0]).to_text()
                     candidates = search_cosine(db, vector, vector_count, list(keyword))
                 distances = {key: distance for key, _, distance in candidates}

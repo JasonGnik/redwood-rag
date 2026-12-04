@@ -112,13 +112,35 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(answer, self.draft)
         self.assertIn("citation", details["rejected_edit"])
 
-    def test_review_recovers_unique_quote_without_reordering_sources(self):
+    def test_review_rejects_rebinding_quote_from_another_project(self):
         from answering import Review
-        self.sources.append({"chunk_id": "two", "text": "Owner is Pat."})
-        corrected = Answer(status="answered", missing="", claims=self.draft["claims"] + [
+        self.sources = [
+            {"chunk_id": "project-a", "text": "Project A. Retain backups for 24 hours."},
+            {"chunk_id": "project-b", "text": "Project B. Retain backups for 48 hours."},
+        ]
+        self.draft = Answer(status="answered", missing="", claims=[{
+            "passage": 1, "statement": "Project A retains backups for 24 hours.",
+            "quote": "Retain backups for 24 hours.",
+        }]).model_dump()
+        edit = Answer(status="answered", missing="", claims=[{
+            "passage": 1, "statement": "Project A retains backups for 48 hours.",
+            "quote": "Retain backups for 48 hours.",
+        }])
+        decision = Review(action="revise", reason="Change retention window", query="", replacement=edit)
+        answer, sources, details = self.run_review(decision)
+        self.assertEqual(answer, self.draft)
+        self.assertEqual(sources, self.sources)
+        self.assertIn("citation", details["rejected_edit"])
+
+    def test_final_rejects_rebinding_quote_after_second_search(self):
+        from answering import Review
+        decision = Review(action="search", reason="Missing owner", query="certificate owner", replacement=self.draft)
+        extra = {"chunk_id": "two", "text": "The other certificate. Owner is Pat."}
+        self.retrieve.return_value = [extra]
+        final = Answer(status="answered", missing="", claims=self.draft["claims"] + [
             {"passage": 1, "statement": "Pat owns it.", "quote": "Owner is Pat."},
         ])
-        answer, sources, _ = self.run_review(Review(action="revise", reason="Added owner", query="",
-                                                   replacement=corrected))
-        self.assertEqual(answer["claims"][-1]["passage"], 2)
-        self.assertEqual(sources, self.sources)
+        answer, sources, details = self.run_review(decision, final)
+        self.assertEqual(answer, self.draft)
+        self.assertEqual(sources, self.sources + [extra])
+        self.assertIn("citation", details["rejected_final"])

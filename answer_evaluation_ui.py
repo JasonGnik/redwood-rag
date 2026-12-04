@@ -154,7 +154,7 @@ def render_answer_evaluation(selected, manifest, get_retriever):
                     st.caption("An edit failed citation validation. The previous cited answer was retained at that step.")
                 if review["action"] == "search":
                     st.caption(f"Follow-up query · {review['query']} · {len(review['added_sources'])} new sources")
-            if row.get("expected_documents"):
+            if row.get("expected_documents") and "matched_documents" in row:
                 gold = row["expected_documents"]
                 matched = row["matched_documents"]
                 st.caption(f"Expected sources retrieved: {len(matched)}/{len(gold)}")
