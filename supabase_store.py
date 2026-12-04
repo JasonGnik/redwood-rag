@@ -8,6 +8,8 @@ from pathlib import Path
 import psycopg
 from dotenv import load_dotenv
 
+import semantic_reranking
+
 
 HYBRID_KEYWORD_CANDIDATES = 300
 
@@ -35,9 +37,12 @@ def cloud_manifest():
                             from search_index where name='firstagent' and ready""").fetchone()
     if not row:
         raise ValueError("Supabase import is incomplete.")
+    hybrid_method = "Parent BM25 + chunk cosine"
+    if os.getenv("FIRSTAGENT_SEMANTIC_RERANK") == "1":
+        hybrid_method += " + Codex reranking"
     return {**row[0], "backend": "supabase", "project_ref": os.environ["FIRSTAGENT_SUPABASE_REF"],
             "keyword_method": "PostgreSQL full-text candidates + BM25",
-            "vector_method": "Exact pgvector halfvec cosine", "hybrid_method": "Parent BM25 + chunk cosine",
+            "vector_method": "Exact pgvector halfvec cosine", "hybrid_method": hybrid_method,
             "imported_chunks": row[1], "average_chunk_tokens": row[2], "common_term_idf": row[3]}
 
 
@@ -172,6 +177,15 @@ def hosted_search_settings(mode, top_k, vector_weight):
     }
     if hybrid:
         settings["ranking_method"] = "normalized_parent_bm25_plus_chunk_cosine"
+        if os.getenv("FIRSTAGENT_SEMANTIC_RERANK") == "1":
+            settings.update(
+                keyword_candidates=max(semantic_reranking.KEYWORD_CANDIDATES, top_k),
+                vector_candidates=max(semantic_reranking.VECTOR_CANDIDATES, top_k),
+                ranking_method="codex_rerank_parent_hybrid",
+                rerank_candidates=semantic_reranking.PARENT_CANDIDATES,
+                rerank_model=semantic_reranking.MODEL,
+                rerank_reasoning_effort=semantic_reranking.REASONING_EFFORT,
+            )
     else:
         settings.update(ranking_method="weighted_rrf", rrf_constant=RRF_CONSTANT)
     return settings
@@ -200,42 +214,57 @@ class SupabaseRetriever:
         keyword_count = settings["keyword_candidates"]
         vector_count = settings["vector_candidates"]
         hybrid = bool(keyword_count and vector_count)
+        rerank_count = settings.get("rerank_candidates", 0)
         query_words = tokenize(question)
         self.last_trace = None
         inputs = {"backend": "supabase", "project_ref": self.manifest["project_ref"], "question": question, "mode": mode,
                   "top_k": top_k, **settings}
-        with self.tracer.span("retrieval", inputs) as trace, connect() as db:
+        with self.tracer.span("retrieval", inputs) as trace:
             keyword, weights = {}, {}
-            with self.tracer.span("postgres-keywords", {"enabled": bool(keyword_count)}) as stage:
-                if keyword_count and query_words:
-                    frequencies = dict(db.execute("select term,chunk_count from search_terms where term=any(%s)",
-                                                  (list(dict.fromkeys(query_words)),)).fetchall())
-                    terms, weights = keyword_plan(query_words, frequencies, self.manifest["imported_chunks"],
-                                                  self.manifest["common_term_idf"])
-                    keyword = search_keywords(db, terms, weights, self.manifest["average_chunk_tokens"], keyword_count)
-                    stage["candidate_terms"] = terms
-                stage["output"] = keyword
-            candidates = []
-            with self.tracer.span("pgvector-cosine", {"enabled": bool(vector_count)}) as stage:
-                if vector_count:
-                    vector = HalfVector(self.embedding([question])[0]).to_text()
-                    candidates = search_cosine(db, vector, vector_count, list(keyword))
-                distances = {key: distance for key, _, distance in candidates}
-                stage["output"] = distances
-            with self.tracer.span("rank-chunks", {"distinct_parents": hybrid}) as stage:
-                if hybrid:
-                    parents = _read_parents(db, list(dict.fromkeys(parent for _, parent, _ in candidates)))
-                    # Estimate the full-document average from the imported chunk stats and stride.
-                    stride_fraction = (CHUNK_TOKENS - OVERLAP_TOKENS) / CHUNK_TOKENS
-                    average_length = (self.manifest["average_chunk_tokens"] * self.manifest["imported_chunks"]
-                                      * stride_fraction / self.manifest["document_count"])
-                    ranked = rank_hybrid(candidates, parents, weights, average_length, weight, top_k)
-                else:
-                    ranked = fuse(keyword, distances, weight, top_k)
+            choices = []
+            with connect() as db:
+                with self.tracer.span("postgres-keywords", {"enabled": bool(keyword_count)}) as stage:
+                    if keyword_count and query_words:
+                        frequencies = dict(db.execute("select term,chunk_count from search_terms where term=any(%s)",
+                                                      (list(dict.fromkeys(query_words)),)).fetchall())
+                        terms, weights = keyword_plan(query_words, frequencies, self.manifest["imported_chunks"],
+                                                      self.manifest["common_term_idf"])
+                        keyword = search_keywords(db, terms, weights, self.manifest["average_chunk_tokens"], keyword_count)
+                        stage["candidate_terms"] = terms
+                    stage["output"] = keyword
+                candidates = []
+                with self.tracer.span("pgvector-cosine", {"enabled": bool(vector_count)}) as stage:
+                    if vector_count:
+                        vector = HalfVector(self.embedding([question])[0]).to_text()
+                        candidates = search_cosine(db, vector, vector_count, list(keyword))
+                    distances = {key: distance for key, _, distance in candidates}
+                    stage["output"] = distances
+                with self.tracer.span("rank-chunks", {"distinct_parents": hybrid}) as stage:
+                    if hybrid:
+                        source_rows = {key: parent for key, parent, _ in candidates}
+                        parents = _read_parents(db, list(dict.fromkeys(source_rows.values())))
+                        # Estimate the full-document average from the imported chunk stats and stride.
+                        stride_fraction = (CHUNK_TOKENS - OVERLAP_TOKENS) / CHUNK_TOKENS
+                        average_length = (self.manifest["average_chunk_tokens"] * self.manifest["imported_chunks"]
+                                          * stride_fraction / self.manifest["document_count"])
+                        ranked = rank_hybrid(candidates, parents, weights, average_length, weight, max(top_k, rerank_count))
+                        if rerank_count:
+                            choices = semantic_reranking.rerank_pool(ranked, parents, source_rows)
+                    else:
+                        ranked = fuse(keyword, distances, weight, top_k)
+                    stage["output"] = ranked
                 chunks = fetch_chunks(db, [key for key, _ in ranked])
-                results = [{**chunks[key], "score": score, "bm25_score": None, "keyword_score": keyword.get(key),
-                            "vector_distance": distances.get(key)} for key, score in ranked]
-                stage["output"] = results
+            positions = []
+            if len(choices) > 1:
+                with self.tracer.span("rerank-parents", {"candidates": len(choices)}) as stage:
+                    try:
+                        positions = semantic_reranking.select_candidates(question, choices)
+                    except ValueError:
+                        stage["fallback"] = True
+                    stage["output"] = positions
+            ranked = semantic_reranking.apply_ranking(ranked, positions, top_k)
+            results = [{**chunks[key], "score": score, "bm25_score": None, "keyword_score": keyword.get(key),
+                        "vector_distance": distances.get(key)} for key, score in ranked]
             trace["output"] = results
             self.last_trace = trace
         return results
