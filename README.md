@@ -37,7 +37,7 @@ Set `FIRSTAGENT_SEMANTIC_RERANK=1` in `.env` to enable semantic reranking for ho
 hybrid search. It retrieves up to 1,800 keyword hits and 500 cosine hits, then
 sends the question, titles, and opening excerpts of the top 160 source records
 to the signed-in Codex CLI. Codex selects up to five sources. A high-scoring
-hybrid leader can keep the last slot if Codex omits it. Hybrid order fills open
+hybrid leader can keep the fifth slot if Codex omits it. Hybrid order fills open
 slots and serves as the fallback if the CLI is unavailable. Each hit keeps its
 matched chunk and hybrid score. This adds a model call to hosted hybrid search,
 including retrieval evaluations.

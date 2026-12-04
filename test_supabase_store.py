@@ -49,10 +49,13 @@ class HostedRankingTests(unittest.TestCase):
         self.assertEqual(apply_ranking(ranked, [161, 3, 3, 0, 2], 4), [ranked[i] for i in (2, 1, 0, 3)])
         self.assertEqual(apply_ranking(ranked, [], 2), ranked[:2])
 
-    def test_reranking_keeps_a_strong_hybrid_leader_in_the_last_slot(self):
-        ranked = [("leader", 0.98), ("second", 0.91), ("third", 0.88)]
-        self.assertEqual(apply_ranking(ranked, [3, 2], 2), [ranked[2], ranked[0]])
-        self.assertEqual(apply_ranking(ranked, [3, 2], 1), [ranked[2]])
+    def test_reranking_keeps_a_strong_hybrid_leader_in_the_fifth_slot(self):
+        ranked = [(str(index), score) for index, score in enumerate([0.98, 0.91, 0.88, 0.8, 0.7, 0.6])]
+        selected = [3, 4, 5, 6, 2]
+        six_results = [ranked[i] for i in [2, 3, 4, 5, 0, 1]]
+        for count in [1, 2, 5, 6]:
+            self.assertEqual(apply_ranking(ranked, selected, count), six_results[:count])
+        self.assertEqual(apply_ranking(ranked, [3, 4, 1, 5, 2], 2), [ranked[2], ranked[3]])
 
     def test_hosted_search_reranks_after_releasing_the_database_connection(self):
         retriever = SupabaseRetriever.__new__(SupabaseRetriever)

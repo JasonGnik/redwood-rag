@@ -51,13 +51,13 @@ def apply_ranking(ranked, positions, top_k):
     """Use valid unique model selections, then fill from the incoming hybrid order."""
     selected = list(dict.fromkeys(
         position for position in positions if 1 <= position <= min(len(ranked), PARENT_CANDIDATES)
-    ))[:min(RERANKED_HITS, top_k)]
+    ))[:RERANKED_HITS]
     prioritized = [ranked[position - 1] for position in selected]
     prioritized.extend(row for position, row in enumerate(ranked, 1) if position not in selected)
-    results = prioritized[:top_k]
-    # Reserve one slot for a strong hybrid leader when the model omits it.
-    if top_k > 1 and len(ranked) > 1 and ranked[0] not in results:
-        leader_score = ranked[0][1]
-        if leader_score >= 0.95 and leader_score - ranked[1][1] >= 0.05:
-            results[-1] = ranked[0]
-    return results
+    # Apply the leader policy before truncation so smaller result sets are prefixes.
+    if len(ranked) > RERANKED_HITS and ranked[0] not in prioritized[:RERANKED_HITS]:
+        leader = ranked[0]
+        if leader[1] >= 0.95 and leader[1] - ranked[1][1] >= 0.05:
+            prioritized.remove(leader)
+            prioritized.insert(RERANKED_HITS - 1, leader)
+    return prioritized[:top_k]
