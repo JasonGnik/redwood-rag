@@ -9,7 +9,7 @@ from pathlib import Path
 import streamlit as st
 
 from source_ui import render_cited_answer, render_results
-from answering import ANSWER_MODEL, INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, answer_question, review_answer
+from answering import ANSWER_MODEL, DRAFT_INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, answer_question, review_answer
 from answer_evaluation_ui import render_answer_evaluation
 from build_index import build
 from eval_retrieval import load_questions
@@ -197,7 +197,7 @@ if submitted:
                     if answer_context == "Whole documents":
                         results = whole_documents(results, retriever.tracer)
                     key = (question.strip(), selected, search_mode, int(top_k), vector_percent, answer_context,
-                           ANSWER_MODEL, INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, tuple(
+                           ANSWER_MODEL, DRAFT_INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, tuple(
                         (r["chunk_id"], r["text"], r.get("matched_excerpt")) for r in results
                     ))
                     cached = st.session_state.get("last_cited_answer")
@@ -287,6 +287,8 @@ if run and run["index"] == selected:
             st.write(f"Review · {review['action']} · {review['reason']}")
             if review.get("rejected_edit") or review.get("rejected_final"):
                 st.caption("An edit failed citation validation. The previous cited answer was retained at that step.")
+            if reason := review.get("retained_draft_reason"):
+                st.caption(f"The earlier draft was retained. {reason}")
             if review["action"] == "search":
                 st.caption(f"Follow-up query · {review['query']} · {len(review['added_sources'])} new sources")
         st.write("**Search stages**")

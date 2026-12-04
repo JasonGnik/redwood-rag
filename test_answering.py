@@ -45,6 +45,18 @@ class AnswerTests(unittest.TestCase):
         self.results.append({"chunk_id": "also", "text": "The other renewal period is 18 months."})
         self.assertEqual(self.generate()["status"], "insufficient")
 
+    def test_draft_exposes_only_the_cited_answer(self):
+        from answering import PlannedAnswer
+        reply = PlannedAnswer(coverage=["Find the validity period."], answer=Answer(
+            status="answered", missing="", claims=[
+                {"statement": "It is valid for 18 months.", "passage": 1, "quote": "valid for 18 months"},
+            ],
+        ))
+        with patch("answering.codex_structured", return_value=reply) as model:
+            answer = answer_question("How long is it valid?", self.results, self.tracer)
+        self.assertIs(model.call_args.args[2], PlannedAnswer)
+        self.assertEqual(answer, reply.answer.model_dump())
+
 
 class ReviewTests(unittest.TestCase):
     def setUp(self):
@@ -57,9 +69,9 @@ class ReviewTests(unittest.TestCase):
                             "quote": "18 months"}], missing="Owner").model_dump()
         self.retrieve = Mock()
 
-    def run_review(self, decision, final=None):
+    def run_review(self, decision, *next_responses):
         from answering import review_answer
-        with patch("answering.codex_structured", side_effect=[decision, final]) as calls:
+        with patch("answering.codex_structured", side_effect=[decision, *next_responses]) as calls:
             result = review_answer("How long and who owns it?", self.draft, self.sources, self.retrieve, self.tracer)
             self.assertTrue(all(c.args[-1] == "gpt-5.6-luna" for c in calls.call_args_list))
             self.assertTrue(all(c.args[0]["question"] == "How long and who owns it?" for c in calls.call_args_list))
@@ -104,6 +116,37 @@ class ReviewTests(unittest.TestCase):
         answer, _, details = self.run_review(decision)
         self.assertEqual(answer, self.draft)
         self.assertEqual(details["added_sources"], [])
+
+    def test_support_check_rejects_a_quote_that_does_not_support_the_claim(self):
+        from answering import Review, RevisionSupport
+        self.sources[0]["text"] += " Pat owns renewals. George owns issuance."
+        edit = Answer(status="answered", missing="", claims=self.draft["claims"] + [
+            {"passage": 1, "statement": "Pat owns issuance too.", "quote": "Pat owns renewals."},
+        ])
+        decision = Review(action="revise", reason="Found the owner", query="", replacement=edit)
+        assessment = RevisionSupport(supported=False, reason="The quote only names the renewals owner.")
+        answer, _, details = self.run_review(decision, assessment)
+        self.assertEqual(answer, self.draft)
+        self.assertIn("renewals owner", details["rejected_edit"])
+        self.retrieve.assert_not_called()
+
+    def test_comparison_accepts_supported_revision(self):
+        from answering import Review, RevisionComparison, RevisionSupport
+        self.sources[0]["text"] += " Pat owns renewals."
+        edit = Answer(status="answered", missing="", claims=self.draft["claims"] + [
+            {"passage": 1, "statement": "Pat owns renewals.", "quote": "Pat owns renewals."},
+        ])
+        decision = Review(action="revise", reason="Found the owner", query="", replacement=edit)
+        assessment = RevisionComparison(use_revision=True, reason="The quote identifies the renewals owner.")
+        support = RevisionSupport(supported=True, reason="")
+        answer, _, details = self.run_review(decision, support, assessment)
+        self.assertEqual(answer, edit.model_dump())
+        self.assertNotIn("rejected_edit", details)
+
+        assessment = RevisionComparison(use_revision=False, reason="The revision drops a supported detail.")
+        answer, _, details = self.run_review(decision, support, assessment)
+        self.assertEqual(answer, self.draft)
+        self.assertEqual(details["retained_draft_reason"], assessment.reason)
 
     def test_revised_citation_is_validated(self):
         from answering import Review
