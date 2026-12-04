@@ -61,7 +61,9 @@ def available_indexes():
             indexes.append((manifest_path.parent, manifest))
         except (OSError, ValueError):
             continue
-    return sorted(indexes, key=lambda item: not item[1]["full_corpus"])
+    return sorted(indexes, key=lambda item: (
+        not item[1]["full_corpus"], item[1].get("backend") != "parent-search",
+    ))
 
 
 def run_build():
@@ -110,7 +112,10 @@ with st.sidebar:
             ),
         )
         manifest = manifests[selected]
-        st.caption(f"{manifest['chunk_count']:,} searchable chunks · MiniLM embeddings")
+        if manifest.get("backend") == "parent-search":
+            st.caption(f"{manifest['document_count']:,} searchable documents")
+        else:
+            st.caption(f"{manifest['chunk_count']:,} searchable chunks · MiniLM embeddings")
         if manifest.get("backend") == "supabase":
             st.link_button("Open Supabase tables", f"https://supabase.com/dashboard/project/{manifest['project_ref']}/editor")
     else:
@@ -157,12 +162,17 @@ with st.sidebar:
             st.selectbox("Development question", list(benchmark), index=None, key="benchmark_question",
                          placeholder="Choose a question", on_change=use_benchmark_question)
     with st.expander("Search settings"):
+        parent_search = manifest.get("backend") == "parent-search"
         keyword_label = "Postgres keyword" if manifest.get("backend") == "supabase" else "BM25 keyword"
         mode = st.selectbox("Search method", ["Hybrid", keyword_label, "Vector semantic"])
         vector_percent = st.slider("Vector contribution in hybrid search", 0, 100, 25, 5, format="%d%%")
         answer_context = st.selectbox("Context for answering", ["Matched chunks", "Whole documents"],
-                                      index=int(manifest.get("backend") == "supabase"))
-        top_k = st.number_input("Chunks to return", min_value=1, max_value=20, value=5)
+                                      index=int(parent_search or manifest.get("backend") == "supabase"))
+        if parent_search:
+            from parent_retrieval import DEFAULT_TOP_K
+            top_k = st.number_input("Documents to return", min_value=1, max_value=20, value=DEFAULT_TOP_K)
+        else:
+            top_k = st.number_input("Chunks to return", min_value=1, max_value=20, value=5)
 
 with st.form("search_form"):
     question = st.text_area("Question", key="question", height=80,
@@ -196,7 +206,7 @@ if submitted:
                 if answer_requested:
                     if answer_context == "Whole documents":
                         results = whole_documents(results, retriever.tracer)
-                    key = (question.strip(), selected, search_mode, int(top_k), vector_percent, answer_context,
+                    key = (question.strip(), selected, search_mode, int(top_k), vector_percent, answer_context, parent_search,
                            ANSWER_MODEL, INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, tuple(
                         (r["chunk_id"], r["text"], r.get("matched_excerpt")) for r in results
                     ))
@@ -210,12 +220,16 @@ if submitted:
                     else:
                         with st.spinner(f"Writing and checking the answer with {ANSWER_MODEL}…"):
                             try:
-                                answer = answer_question(question.strip(), results, retriever.tracer)
-                                def follow_up(query):
-                                    hits = retriever.search(query, search_mode, int(top_k), vector_percent / 100)
-                                    return whole_documents(hits, retriever.tracer) if answer_context == "Whole documents" else hits
+                                if parent_search:
+                                    answer = answer_question(question.strip(), results, retriever.tracer, source_spans=True)
+                                else:
+                                    answer = answer_question(question.strip(), results, retriever.tracer)
 
-                                answer, results, review = review_answer(question.strip(), answer, results, follow_up, retriever.tracer)
+                                    def follow_up(query):
+                                        hits = retriever.search(query, search_mode, int(top_k), vector_percent / 100)
+                                        return whole_documents(hits, retriever.tracer) if answer_context == "Whole documents" else hits
+
+                                    answer, results, review = review_answer(question.strip(), answer, results, follow_up, retriever.tracer)
                                 st.session_state["last_cited_answer"] = {"key": key, "answer": answer, "results": results, "review": review}
                             except Exception as error:
                                 if answer is None:

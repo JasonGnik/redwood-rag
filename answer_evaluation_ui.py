@@ -15,10 +15,15 @@ def render_answer_evaluation(selected, manifest, get_retriever):
     if not manifest["full_corpus"]:
         st.info("Select the full-corpus index to evaluate answers.")
         return
-    st.caption(f"New runs use {ANSWER_MODEL} for drafting, evidence review, follow-up queries, and independent grading.")
-    context = st.selectbox("Context for evaluation", ["Matched chunks", "Whole documents"],
-                           index=int(manifest.get("backend") == "supabase"))
-    if st.button("Run 20-question answer evaluation", help="Compare the first draft with the reviewed answer on the same questions."):
+    parent_search = manifest.get("backend") == "parent-search"
+    if parent_search:
+        st.caption(f"New runs use whole documents and {ANSWER_MODEL} for cited answers and independent grading.")
+        context = "Whole documents"
+    else:
+        st.caption(f"New runs use {ANSWER_MODEL} for drafting, evidence review, follow-up queries, and independent grading.")
+        context = st.selectbox("Context for evaluation", ["Matched chunks", "Whole documents"],
+                               index=int(manifest.get("backend") == "supabase"))
+    if st.button("Run 20-question answer evaluation"):
         bar = st.progress(0, text="Retrieving passages and starting Codex…")
         try:
             retriever = get_retriever(selected, index_version(selected))
@@ -35,7 +40,8 @@ def render_answer_evaluation(selected, manifest, get_retriever):
     report = json.loads(path.read_text())
     if report["index"] != manifest:
         st.caption(f"Historical report from {report['index'].get('backend', 'local Chroma')}.")
-    st.caption(f"Saved run · Answers: {report['answer_model']} · Grader: {report['grader_model']} · Top {report['top_k']} chunk hits · {report.get('answer_context', 'Matched chunks')}")
+    hit_type = "document hits" if report["index"].get("backend") == "parent-search" else "chunk hits"
+    st.caption(f"Saved run · Answers: {report['answer_model']} · Grader: {report['grader_model']} · Top {report['top_k']} {hit_type} · {report.get('answer_context', 'Matched chunks')}")
     if report.get("regraded_from"):
         st.caption(f"Regraded the saved answers and passages from {report['regraded_from']}.")
     rows = report["rows"]

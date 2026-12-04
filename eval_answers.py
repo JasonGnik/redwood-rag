@@ -4,6 +4,7 @@ import argparse
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
@@ -130,7 +131,7 @@ def score_answer(question, row, tracer):
     row["outcome"] = "pass" if row["correct"] and row["citations_supported"] is True else "fail"
 
 
-def evaluate_question(question, retrieve, tracer, prior=None):
+def evaluate_question(question, retrieve, tracer, prior=None, *, source_spans=False):
     row = {key: question[key] for key in ("question_id", "question", "gold_answer", "answer_facts")}
     expected = set(question["expected_doc_ids"])
     row["expected_documents"] = sorted(expected)
@@ -147,7 +148,10 @@ def evaluate_question(question, retrieve, tracer, prior=None):
             if prior is None:
                 stage = "answer-generation"
                 started = time.monotonic()
-                row["answer"] = answer_question(question["question"], row["results"], tracer)
+                if source_spans:
+                    row["answer"] = answer_question(question["question"], row["results"], tracer, source_spans=True)
+                else:
+                    row["answer"] = answer_question(question["question"], row["results"], tracer)
                 row["answer_ms"] = round((time.monotonic() - started) * 1000)
             else:
                 row.update({k: prior[k] for k in ("answer", "answer_ms")})
@@ -158,6 +162,12 @@ def evaluate_question(question, retrieve, tracer, prior=None):
                 initial.update({k: prior[k] for k in ("grade", "grade_ms", "correct", "citations_supported", "outcome")})
             else:
                 score_answer(question, initial, tracer)
+            if source_spans:
+                row.update({k: initial[k] for k in ("grade", "correct", "citations_supported", "outcome", "grade_ms")})
+                row["matched_documents"] = row["initial_matched_documents"]
+                root["output"] = {"outcome": row["outcome"]}
+                row["trace_id"] = root.get("langfuse_trace_id")
+                return row
             row["single_pass"] = {k: initial[k] for k in ("outcome", "answer", "answer_ms", "grade")}
             row["initial_source_count"] = len(row["results"])
             stage = "answer review"
@@ -184,28 +194,41 @@ def evaluate_question(question, retrieve, tracer, prior=None):
     return row
 
 
-def run_answer_eval(retriever, progress=None, *, full_documents=False, single_pass_report=None):
+def run_answer_eval(retriever, progress=None, *, full_documents=False, single_pass_report=None, all_dev=False):
     if not retriever.manifest["full_corpus"]:
         raise ValueError("Select a full-corpus index.")
     # load_questions already shuffles with seed 42 before reserving the test split.
-    questions = load_questions("dev")[:20]
+    development = load_questions("dev")
+    questions = development if all_dev else development[:20]
+    source_spans = retriever.manifest.get("backend") == "parent-search"
+    if source_spans:
+        from parent_retrieval import DEFAULT_TOP_K
+        full_documents = True
+        top_k = DEFAULT_TOP_K
+    else:
+        top_k = 5
     now = datetime.now(timezone.utc)
     report = {
         "run_id": f"{now:%Y%m%dT%H%M%SZ}_{uuid4().hex[:8]}", "created_at": now.isoformat(),
         "index": retriever.manifest, "answer_model": ANSWER_MODEL, "grader_model": GRADER_MODEL,
-        "audit_scope": "failed answers", "evidence_auditor_model": GRADER_MODEL,
-        "review_model": ANSWER_MODEL, "max_extra_searches": 1,
         "answer_context": "Whole documents" if full_documents else "Matched chunks",
-        "reasoning_effort": "low", "split": "dev", "top_k": 5, "vector_weight": 0.25,
+        "reasoning_effort": "low", "split": "dev", "top_k": top_k, "vector_weight": 0.25,
         "question_ids": [q["question_id"] for q in questions], "rows": [],
     }
-    if len(questions) != 20:
+    if source_spans:
+        report["answer_method"] = "Cited source spans"
+    else:
+        report.update(audit_scope="failed answers", evidence_auditor_model=GRADER_MODEL,
+                      review_model=ANSWER_MODEL, max_extra_searches=1)
+    if not all_dev and len(questions) != 20:
         raise ValueError("Expected 20 development questions.")
     REPORT_DIR.mkdir(exist_ok=True)
     path = REPORT_DIR / (report["run_id"] + ".json")
     rows = {}
     prior_rows = {}
     if single_pass_report is not None:
+        if source_spans:
+            raise ValueError("The paired review replay requires a chunk or Supabase index.")
         if single_pass_report.get("review_model") or len(single_pass_report["rows"]) != len(questions):
             raise ValueError("Choose a complete single-pass report.")
         for key in ("index", "question_ids", "answer_model", "grader_model", "answer_context", "top_k", "vector_weight", "reasoning_effort"):
@@ -214,8 +237,9 @@ def run_answer_eval(retriever, progress=None, *, full_documents=False, single_pa
         report["single_pass_run_id"] = single_pass_report["run_id"]
         prior_rows = {r["question_id"]: r for r in single_pass_report["rows"]}
 
-    # The local retriever shares an encoder and the last search trace.
-    retrieval_lock = Lock()
+    # The Chroma and Supabase retrievers share embedding clients across calls.
+    # Parent search opens its own read-only SQLite connection for each search.
+    retrieval_lock = nullcontext() if source_spans else Lock()
 
     def retrieve(query):
         with retrieval_lock:
@@ -227,7 +251,8 @@ def run_answer_eval(retriever, progress=None, *, full_documents=False, single_pa
         for q in questions:
             prior = prior_rows.get(q["question_id"])
             futures.append(pool.submit(evaluate_question, q, retrieve, retriever.tracer,
-                                       prior if prior and "answer" in prior else None))
+                                       prior if prior and "answer" in prior else None,
+                                       source_spans=source_spans))
         for future in as_completed(futures):
             row = future.result()
             rows[row["question_id"]] = row
@@ -244,9 +269,12 @@ def run_answer_eval(retriever, progress=None, *, full_documents=False, single_pa
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--single-pass-report", type=Path, help="Reuse the exact drafts and grades of a matching single-pass run.")
+    parser.add_argument("--index-dir", type=Path, help="Select the search index.")
+    parser.add_argument("--all-dev", action="store_true", help="Evaluate all 104 development questions.")
     args = parser.parse_args()
     baseline = json.loads(args.single_pass_report.read_text()) if args.single_pass_report else None
-    retriever = make_retriever()
+    retriever = make_retriever(args.index_dir)
     report = run_answer_eval(retriever, lambda *args: print(*args, flush=True),
-                             full_documents=retriever.manifest.get("backend") == "supabase", single_pass_report=baseline)
+                             full_documents=retriever.manifest.get("backend") == "supabase",
+                             single_pass_report=baseline, all_dev=args.all_dev)
     print(REPORT_DIR / (report["run_id"] + ".json"))

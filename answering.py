@@ -96,11 +96,15 @@ def codex_answer(question, results):
                             INSTRUCTIONS, Answer, ANSWER_MODEL)
 
 
-def answer_question(question, results, tracer):
+def answer_question(question, results, tracer, *, source_spans=False):
     with tracer.span("answer-generation", {
         "provider": "codex-cli", "model": ANSWER_MODEL, "question": question, "chunk_ids": [row["chunk_id"] for row in results],
     }) as span:
-        answer = codex_answer(question, results)
+        if source_spans:
+            from grounded_answer import grounded_answer
+            answer = grounded_answer(question, results)
+        else:
+            answer = codex_answer(question, results)
         claim_count = len(answer.claims) if answer.status in {"answered", "partial"} else 0
         span["output"] = validated_answer(answer, results, discard_invalid=True, repair_citations=True)
         discarded = claim_count - len(span["output"]["claims"])
