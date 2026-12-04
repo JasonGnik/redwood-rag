@@ -10,6 +10,17 @@ import eval_retrieval as evaluation
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_parent_report_saves_the_exact_query_dependent_passage(self):
+        retriever = Mock()
+        retriever.manifest = {"backend": "parent-search"}
+        result = {"doc_id": "a", "chunk_id": "a:0:parent-match", "title": "Guide",
+                  "text": "Guide\n\nRelevant detail.", "char_start": 40, "char_end": 56}
+        retriever.search.return_value = [result]
+        question = {"question_id": "q", "question": "Find a detail", "expected_doc_ids": ["a"]}
+        with contextlib.redirect_stdout(io.StringIO()):
+            _, rows = evaluation.evaluate(retriever, [question])
+        self.assertEqual([row["retrieved_passages"] for row in rows], [[result]] * 3)
+
     def test_duplicate_chunks_do_not_inflate_recall(self):
         retriever = Mock()
         retriever.search.return_value = [

@@ -9,7 +9,8 @@ from pathlib import Path
 import streamlit as st
 
 from source_ui import render_cited_answer, render_results
-from answering import ANSWER_MODEL, INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, answer_question, review_answer
+from answering import (ANSWER_MODEL, PARENT_ANSWER_MODEL, INSTRUCTIONS, REVIEW_INSTRUCTIONS,
+                       FINAL_INSTRUCTIONS, answer_question, review_answer)
 from answer_evaluation_ui import render_answer_evaluation
 from build_index import build
 from eval_retrieval import load_questions
@@ -61,7 +62,9 @@ def available_indexes():
             indexes.append((manifest_path.parent, manifest))
         except (OSError, ValueError):
             continue
-    return sorted(indexes, key=lambda item: not item[1]["full_corpus"])
+    return sorted(indexes, key=lambda item: (
+        not item[1]["full_corpus"], item[1].get("backend") != "parent-search",
+    ))
 
 
 def run_build():
@@ -110,7 +113,8 @@ with st.sidebar:
             ),
         )
         manifest = manifests[selected]
-        st.caption(f"{manifest['chunk_count']:,} searchable chunks · MiniLM embeddings")
+        if manifest.get("backend") != "parent-search":
+            st.caption(f"{manifest['chunk_count']:,} searchable chunks · MiniLM embeddings")
         if manifest.get("backend") == "supabase":
             st.link_button("Open Supabase tables", f"https://supabase.com/dashboard/project/{manifest['project_ref']}/editor")
     else:
@@ -157,12 +161,19 @@ with st.sidebar:
             st.selectbox("Development question", list(benchmark), index=None, key="benchmark_question",
                          placeholder="Choose a question", on_change=use_benchmark_question)
     with st.expander("Search settings"):
+        parent_search = manifest.get("backend") == "parent-search"
+        answer_model = PARENT_ANSWER_MODEL if parent_search else ANSWER_MODEL
         keyword_label = "Postgres keyword" if manifest.get("backend") == "supabase" else "BM25 keyword"
         mode = st.selectbox("Search method", ["Hybrid", keyword_label, "Vector semantic"])
-        vector_percent = st.slider("Vector contribution in hybrid search", 0, 100, 25, 5, format="%d%%")
+        balance_label = "Hybrid search balance" if parent_search else "Vector contribution in hybrid search"
+        vector_percent = st.slider(balance_label, 0, 100, 25, 5, format="%d%%")
         answer_context = st.selectbox("Context for answering", ["Matched chunks", "Whole documents"],
-                                      index=int(manifest.get("backend") == "supabase"))
-        top_k = st.number_input("Chunks to return", min_value=1, max_value=20, value=5)
+                                      index=int(parent_search or manifest.get("backend") == "supabase"))
+        if parent_search:
+            from parent_retrieval import DEFAULT_TOP_K
+            top_k = st.number_input("Documents to return", min_value=1, max_value=20, value=DEFAULT_TOP_K)
+        else:
+            top_k = st.number_input("Chunks to return", min_value=1, max_value=20, value=5)
 
 with st.form("search_form"):
     question = st.text_area("Question", key="question", height=80,
@@ -186,6 +197,7 @@ if submitted:
             answer_error = None
             review = None
             reused_answer = False
+            answer_metadata = {}
             context = retriever.tracer.span("question-answering", {"question": question.strip()}) if answer_requested else nullcontext()
             with context as qa_trace:
                 started = time.perf_counter()
@@ -196,27 +208,37 @@ if submitted:
                 if answer_requested:
                     if answer_context == "Whole documents":
                         results = whole_documents(results, retriever.tracer)
-                    key = (question.strip(), selected, search_mode, int(top_k), vector_percent, answer_context,
-                           ANSWER_MODEL, INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, tuple(
+                    key = (question.strip(), selected, search_mode, int(top_k), vector_percent, answer_context, parent_search,
+                           answer_model, INSTRUCTIONS, REVIEW_INSTRUCTIONS, FINAL_INSTRUCTIONS, tuple(
                         (r["chunk_id"], r["text"], r.get("matched_excerpt")) for r in results
                     ))
                     cached = st.session_state.get("last_cited_answer")
                     if cached and cached["key"] == key:
                         answer = cached["answer"]
                         results, review = cached["results"], cached["review"]
+                        answer_metadata = cached.get("metadata", {})
                         reused_answer = True
-                        with retriever.tracer.span("reuse-verified-answer", {"model_name": ANSWER_MODEL}) as span:
+                        reused_model = answer_metadata.get("answer_model_used", answer_model)
+                        with retriever.tracer.span("reuse-verified-answer", {"model_name": reused_model}) as span:
                             span["output"] = {"status": answer["status"]}
                     else:
-                        with st.spinner(f"Writing and checking the answer with {ANSWER_MODEL}…"):
+                        with st.spinner("Writing and checking the answer…"):
                             try:
-                                answer = answer_question(question.strip(), results, retriever.tracer)
-                                def follow_up(query):
-                                    hits = retriever.search(query, search_mode, int(top_k), vector_percent / 100)
-                                    return whole_documents(hits, retriever.tracer) if answer_context == "Whole documents" else hits
+                                if parent_search:
+                                    answer = answer_question(question.strip(), results, retriever.tracer,
+                                                             source_spans=True, metadata=answer_metadata)
+                                else:
+                                    answer = answer_question(question.strip(), results, retriever.tracer)
 
-                                answer, results, review = review_answer(question.strip(), answer, results, follow_up, retriever.tracer)
-                                st.session_state["last_cited_answer"] = {"key": key, "answer": answer, "results": results, "review": review}
+                                    def follow_up(query):
+                                        hits = retriever.search(query, search_mode, int(top_k), vector_percent / 100)
+                                        return whole_documents(hits, retriever.tracer) if answer_context == "Whole documents" else hits
+
+                                    answer, results, review = review_answer(question.strip(), answer, results, follow_up, retriever.tracer)
+                                st.session_state["last_cited_answer"] = {
+                                    "key": key, "answer": answer, "results": results, "review": review,
+                                    "metadata": answer_metadata,
+                                }
                             except Exception as error:
                                 if answer is None:
                                     if not isinstance(error, ValueError):
@@ -237,9 +259,11 @@ if submitted:
             st.session_state["last_run"] = {
                 "question": question.strip(), "mode": mode, "vector_percent": vector_percent,
                 "top_k": int(top_k), "index": selected, "results": results,
+                "parent_search": parent_search,
                 "latency_ms": elapsed_ms, "trace": trace, "trace_url": trace_url,
                 "langfuse_configured": retriever.tracer.client is not None,
-                "answer_context": answer_context, "review": review, "answer": answer, "answer_error": answer_error, "reused_answer": reused_answer, "answer_model": ANSWER_MODEL, "search_stages": search_trace.get("stages", []),
+                "answer_context": answer_context, "review": review, "answer": answer, "answer_error": answer_error, "reused_answer": reused_answer, "answer_model": answer_model, "search_stages": search_trace.get("stages", []),
+                **answer_metadata,
             }
         except ValueError as error:
             st.error(str(error))
@@ -278,11 +302,15 @@ if run and run["index"] == selected:
     with st.expander("Run details"):
         st.caption(f"{run['question']} · {run['mode']} · {run['top_k']} requested passages · {run['latency_ms']:,.0f} ms")
         if run["mode"] == "Hybrid":
-            st.caption(f"{100 - run['vector_percent']}% keyword / {run['vector_percent']}% vector")
+            if run.get("parent_search"):
+                st.caption(f"Hybrid search balance: {run['vector_percent']}%")
+            else:
+                st.caption(f"{100 - run['vector_percent']}% keyword / {run['vector_percent']}% vector")
         if run.get("answer"):
             st.caption(f"Context: {run.get('answer_context', 'Matched chunks')} · {len(run['results'])} sources")
         if run.get("answer_model") and run.get("answer"):
-            st.caption(f"Answer model: {run['answer_model']}" + (" · reused verified answer" if run.get("reused_answer") else ""))
+            st.caption(f"Answer model: {run.get('answer_model_used', run['answer_model'])}" +
+                       (" · reused verified answer" if run.get("reused_answer") else ""))
         if review := run.get("review"):
             st.write(f"Review · {review['action']} · {review['reason']}")
             if review.get("rejected_edit") or review.get("rejected_final"):

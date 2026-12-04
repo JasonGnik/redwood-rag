@@ -27,6 +27,7 @@ def load_questions(split="dev"):
 
 def evaluate(retriever, questions, top_k=5, vector_weight=0.25, progress=None):
     summaries, details = [], []
+    parent_search = retriever.manifest.get("backend") == "parent-search"
     questions = [question for question in questions if question["expected_doc_ids"]]
     completed, total = 0, len(questions) * len(MODES)
     for mode in MODES:
@@ -50,6 +51,13 @@ def evaluate(retriever, questions, top_k=5, vector_weight=0.25, progress=None):
                 "reciprocal_rank": 1 / first_hit if first_hit else 0,
                 "latency_ms": latency_ms,
             })
+            if parent_search:
+                # A parent match is a query-dependent excerpt, so its ID alone
+                # cannot reconstruct the text shown during the evaluation.
+                rows[-1]["retrieved_passages"] = [
+                    {key: result[key] for key in ("chunk_id", "doc_id", "title", "text", "char_start", "char_end")}
+                    for result in results
+                ]
             completed += 1
             if progress:
                 progress(completed, total, f"{mode.upper()}: {completed}/{total} searches complete")
@@ -78,10 +86,13 @@ def run_evaluation(retriever, split="dev", top_k=5, vector_weight=0.25, progress
         retriever.tracer.flush()
     now = datetime.now(timezone.utc)
     run_id = f"{now:%Y%m%dT%H%M%SZ}_{uuid4().hex[:8]}"
-    if retriever.manifest.get("backend") == "supabase":
+    backend = retriever.manifest.get("backend")
+    if backend == "supabase":
         settings = {"search_settings": {
             mode: hosted_search_settings(mode, top_k, vector_weight) for mode in MODES
         }}
+    elif backend == "parent-search":
+        settings = {"search_settings": {"hybrid": {"ranking_method": "reranked_parent_documents"}}}
     else:
         settings = {"candidates_per_search": CANDIDATES, "rrf_constant": RRF_CONSTANT}
     report = {

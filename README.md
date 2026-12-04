@@ -9,8 +9,8 @@ highlighted text in the Sources panel. In the sidebar, open **Try a question wit
 development question. After generation, compare the answer with the benchmark
 facts and check its citations. The live answer and review calls have access to the question and retrieved evidence. The app checks that the quoted text occurs in the cited passage.
 Off-topic and insufficient-evidence responses have no generated claims.
-Partial answers identify what evidence is missing. **Search documents** and the
-retrieval evaluation work independently of Codex. With Langfuse configured,
+Partial answers identify what evidence is missing. The Chroma and Supabase
+retrieval modes can search without Codex. With Langfuse configured,
 answer generation and retrieval appear under the same Q&A trace.
 
 ## Hosted corpus
@@ -126,6 +126,30 @@ The weights affect rank contributions; they do not specify the fraction of resul
 from each search. Raw BM25 scores and cosine distances are not added together.
 No query rewriting, retrieval filters, learned reranker, or tool-selection loop yet.
 Document IDs and offsets are retained for citations and evaluation.
+
+## Local parent search
+
+Prepare this index using the existing MiniLM export directory with
+`chunk_embeddings.npy`, `chunk_meta.jsonl`, `chunks.jsonl`, and the MiniLM `onnx/` directory.
+Use the same `data/docs.parquet` used for that export.
+
+```bash
+python prepare_parent_index.py --vectors-dir ../vector-proxy --index-dir data/parent-index
+python agent.py --index-dir data/parent-index --top-k 12 "How do I roll back perf-canary?"
+python eval_answers.py --index-dir data/parent-index
+python eval_answers.py --index-dir data/parent-index --all-dev
+```
+
+Preparation copies the existing chunk vectors and computes BGE vectors for the
+document titles and openings. It downloads two pinned ONNX models from Hugging
+Face. Use an x86 CPU with AVX2 for the quantized reranker. Hybrid search expands
+the query, combines SQLite FTS5 and dense candidates, and reranks passages before
+selecting distinct source records. The playground lists the index in its local
+index selector. It answers from whole records using Sol and falls back to Luna
+when the primary generation fails. Evaluation grades the citations and facts
+with Luna and the existing development rubric. Both commands save row-level
+reports to `data/answer_evaluations/`. The prepared index is the default when
+no Supabase backend or explicit index is selected.
 
 ## Evaluate before tuning
 

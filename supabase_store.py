@@ -51,11 +51,21 @@ def index_version(path):
 
 
 def make_retriever(path=None):
-    from retrieval import INDEX_DIR, Retriever
-    selected = path or cloud_index() or INDEX_DIR
+    import json
+
+    from retrieval import DATA_DIR, INDEX_DIR, Retriever
+    selected = path or cloud_index()
+    if selected is None:
+        parent_index = DATA_DIR / "parent-index"
+        selected = parent_index if (parent_index / "manifest.json").is_file() else INDEX_DIR
     if str(selected).startswith("supabase://"):
         return SupabaseRetriever()
-    return Retriever(Path(selected))
+    selected = Path(selected)
+    manifest = selected / "manifest.json"
+    if manifest.is_file() and json.loads(manifest.read_text()).get("backend") == "parent-search":
+        from parent_retrieval import ParentRetriever
+        return ParentRetriever(selected)
+    return Retriever(selected)
 
 
 def fetch_chunks(db, ids):
